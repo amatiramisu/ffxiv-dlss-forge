@@ -421,7 +421,7 @@ namespace
 	bool run_nr(ID3D11DeviceContext *ctx, const Parameter *p, const feature_record &r, const forge::settings &s, ID3D11Resource *out,
 		unsigned int bx, unsigned int by, unsigned int rw, unsigned int rh, bool dlss_ok, bool reset, forge::nr::stage at)
 	{
-		if (!s.enabled || s.guest_mode || !s.nr.enabled)
+		if (!s.enabled || !s.nr.enabled)
 		{
 			if (g_nr_on)
 			{
@@ -1124,7 +1124,7 @@ namespace
 	// With g_feature_lock held: the model goes when DLSS 5 is off; true while the Present stage runs
 	bool present_stage_locked(const forge::settings &s)
 	{
-		if (!s.enabled || s.guest_mode || !s.nr.enabled)
+		if (!s.enabled || !s.nr.enabled)
 		{
 			if (g_nr_on) forge::nr::release();
 			g_nr_on = false;
@@ -1137,14 +1137,14 @@ namespace
 bool forge::ngx_hook::present_stage_selected()
 {
 	const forge::settings s = forge::get_settings();
-	return s.enabled && !s.guest_mode && s.nr.enabled && s.nr.selected_stage() == forge::nr::stage::present;
+	return s.enabled && s.nr.enabled && s.nr.selected_stage() == forge::nr::stage::present;
 }
 
 void forge::ngx_hook::present_frame(ID3D11DeviceContext *ctx, ID3D11Resource *image, bool run_model, bool linear_hdr,
 	uint64_t frame_serial, bool diagnostics, unsigned int color_space)
 {
 	const forge::settings s = forge::get_settings();
-	const bool off = !s.enabled || s.guest_mode || !s.nr.enabled;
+	const bool off = !s.enabled || !s.nr.enabled;
 	diagnostics = diagnostics && (s.motion_capture || forge::motion_diagnostics::active());
 	if (!run_model && !diagnostics && !(off && g_nr_on.load(std::memory_order_relaxed)))
 		return;

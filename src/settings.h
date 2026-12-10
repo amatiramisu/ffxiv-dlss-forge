@@ -23,7 +23,6 @@ namespace forge
 	struct settings
 	{
 		bool enabled = true;
-		bool guest_mode = false;     // another add-on handles NR; Forge retains DLSS/DLAA controls
 		render_lock lock = render_lock::native;
 		float render_scale = 100.0f; // percent, used by render_lock::fixed
 		unsigned int preset = 11;    // NGX preset value; 0 = game/NVIDIA default, 11 = K

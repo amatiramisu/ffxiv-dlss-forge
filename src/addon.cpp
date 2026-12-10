@@ -242,7 +242,6 @@ namespace
 	{
 		forge::settings s;
 		s.enabled = read_int("Enabled", s.enabled ? 1 : 0) != 0;
-		s.guest_mode = read_int("GuestMode", s.guest_mode ? 1 : 0) != 0;
 		s.lock = static_cast<forge::render_lock>(read_int("RenderLock", static_cast<int>(s.lock)));
 		if (static_cast<int>(s.lock) < 0 || static_cast<int>(s.lock) > 2)
 			s.lock = forge::render_lock::native;
@@ -268,7 +267,6 @@ namespace
 	void save_settings(const forge::settings &s)
 	{
 		reshade::set_config_value(nullptr, section, "Enabled", s.enabled ? 1 : 0);
-		reshade::set_config_value(nullptr, section, "GuestMode", s.guest_mode ? 1 : 0);
 		reshade::set_config_value(nullptr, section, "RenderLock", static_cast<int>(s.lock));
 		write_float("RenderScale", s.render_scale);
 		reshade::set_config_value(nullptr, section, "Preset", static_cast<int>(s.preset));
@@ -881,7 +879,7 @@ namespace
 			}
 			ImGui::EndDisabled();
 			if (i == WINE_DSR_NEURAL && !neural && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-				ImGui::SetTooltip("Needs a supported NVIDIA GPU and DL-DSR assets\n(included in Proton Wineland FFXIV releases).");
+				ImGui::SetTooltip("Needs a supported NVIDIA GPU and DL-DSR assets.");
 		}
 
 		bool valid = method == WINE_DSR_OFF, larger = false;
@@ -1048,9 +1046,7 @@ namespace
 		}
 		if (s.enabled)
 		{
-			if (s.guest_mode)
-				snprintf(line2, sizeof(line2), "Guest mode  external neural rendering");
-			else if (ns.active)
+			if (ns.active)
 			{
 				const char *network = ns.pass[0].network[0] ? ns.pass[0].network : "?";
 				char timing[32] = "";
@@ -1103,8 +1099,6 @@ namespace
 			ImGui::TextColored(colour_ok, "active");
 
 		ImGui::BeginDisabled(!s.enabled);
-		changed |= ImGui::Checkbox("Guest mode", &s.guest_mode);
-		ImGui::SetItemTooltip("Leaves DLSS 5 to another add-on; keeps DLSS/DLAA controls.");
 
 		ImGui::SeparatorText("Render resolution");
 		int lock = static_cast<int>(s.lock);
@@ -1157,11 +1151,6 @@ namespace
 
 		changed |= ImGui::Checkbox("DLSS on-screen indicator", &s.indicator);
 
-		ImGui::EndDisabled();
-
-		if (s.enabled && s.guest_mode)
-			ImGui::TextDisabled("Guest mode: neural rendering is handled by the external add-on.");
-		ImGui::BeginDisabled(!s.enabled || s.guest_mode);
 		draw_nr(s.nr, changed);
 		ImGui::EndDisabled();
 		ImGui::Spacing();
@@ -1364,8 +1353,8 @@ namespace
 		dock_into_reshade_tabs();
 		const forge::settings s = forge::get_settings();
 		forge::ngx_hook::set_indicator_registry(false); // NVIDIA's indicator stays off; ours is drawn after the effects
-		FORGE_LOG("settings: active=%d guest=%d lock=%d scale=%.1f preset=%c exposure=%d desktop=%ux%u indicator=%d",
-			s.enabled, s.guest_mode, static_cast<int>(s.lock), s.render_scale, ngx::preset_letter(s.preset), static_cast<int>(s.exposure),
+		FORGE_LOG("settings: active=%d lock=%d scale=%.1f preset=%c exposure=%d desktop=%ux%u indicator=%d",
+			s.enabled, static_cast<int>(s.lock), s.render_scale, ngx::preset_letter(s.preset), static_cast<int>(s.exposure),
 			s.desktop_w, s.desktop_h, s.indicator);
 		const forge::nr::tuning t = s.nr.resolve(0);
 		FORGE_LOG("DLSS 5: on=%d stage=%d temporal=%d passes=%u network=%u model=%c intensity=%.2f structure=%.2f tone=%.2f automask=%d character=%.2f resolution=%.0f%% mask=%d blend=%d",
@@ -1409,7 +1398,7 @@ namespace
 
 	void log_nr_state(const forge::settings &s)
 	{
-		const int on = s.enabled && !s.guest_mode && s.nr.enabled ? 1 : 0;
+		const int on = s.enabled && s.nr.enabled ? 1 : 0;
 		const int stage = static_cast<int>(s.nr.selected_stage());
 		const unsigned int passes = s.nr.pass_count();
 		if (on == g_nr_logged.on && (on == 0 || (stage == g_nr_logged.stage && passes == g_nr_logged.passes)))
