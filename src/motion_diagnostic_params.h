@@ -6,7 +6,7 @@ namespace forge::motion_diagnostics
 {
 	struct shader_params
 	{
-		uint32_t input_size[4];  // current width/height, previous width/height
+		uint32_t input_size[4];  // current width/height, unused
 		uint32_t output_size[4];
 		uint32_t guide_size[4];  // motion width/height, depth width/height
 		float scale[4];         // raw motion to UV: render units, texture units

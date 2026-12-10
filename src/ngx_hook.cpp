@@ -5,6 +5,7 @@
 #include "nr_bridge.h"
 #include "settings.h"
 #include <d3d11_4.h>
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -48,8 +49,8 @@ namespace
 
 	SRWLOCK g_feature_lock = SRWLOCK_INIT; // serializes the wrapped create/evaluate/release
 	SRWLOCK g_stats_lock = SRWLOCK_INIT;
+	SRWLOCK g_native_lock = SRWLOCK_INIT;
 	forge::ngx_hook::stats g_stats;
-	forge::ngx_hook::inputs g_inputs; // under g_stats_lock
 
 	struct effective
 	{
@@ -97,7 +98,9 @@ namespace
 	std::atomic<bool> g_nr_on { false }; // the NR bridge holds resources for the game's frame
 
 	// No reference is held: the context belongs to the game's device, and ReShade clears it before that device goes.
-	std::atomic<ID3D11DeviceContext *> g_native_ctx { nullptr };
+	// Guarded by g_native_lock so unwrap(dev) never races with clear_native_context.
+	ID3D11DeviceContext *g_native_ctx = nullptr;
+	ID3D11Device *g_native_dev = nullptr;
 
 	// ReShade effects against the DLSS evaluate in the immediate context's order (see effects_on_queue)
 	std::atomic<uint64_t> g_eval_serial { 0 };          // DLSS evaluations of tracked features
@@ -110,29 +113,30 @@ namespace
 	// The native immediate context for the game's immediate context; any other context stays as it is.
 	ID3D11DeviceContext *unwrap(ID3D11DeviceContext *ctx)
 	{
-		ID3D11DeviceContext *native = g_native_ctx.load();
-		if (native == nullptr || ctx == nullptr || ctx == native || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
+		if (ctx == nullptr)
+			return ctx;
+		AcquireSRWLockShared(&g_native_lock);
+		ID3D11DeviceContext *native = g_native_ctx;
+		ReleaseSRWLockShared(&g_native_lock);
+		if (native == nullptr || ctx == native || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE)
 			return ctx;
 		return native;
 	}
 
-	// The device below ReShade's wrapper for the game's device, from the native immediate context. No reference
-	// is kept: the native context belongs to that device.
+	// The device below ReShade's wrapper for the game's device, cached while the native context is registered.
 	ID3D11Device *unwrap(ID3D11Device *dev)
 	{
-		ID3D11DeviceContext *native_ctx = g_native_ctx.load();
-		if (native_ctx == nullptr || dev == nullptr)
+		if (dev == nullptr)
 			return dev;
-		ID3D11Device *native = nullptr;
-		native_ctx->GetDevice(&native);
-		if (native == nullptr)
-			return dev;
-		native->Release();
-		return native;
+		AcquireSRWLockShared(&g_native_lock);
+		ID3D11Device *native = g_native_dev;
+		ReleaseSRWLockShared(&g_native_lock);
+		return native != nullptr ? native : dev;
 	}
 
-	// NGX keeps the Init device and creates the D3D11 objects of its features on it, shaders and state objects included
-	std::atomic<bool> g_init_native { false };
+	// NGX keeps the Init device and creates the D3D11 objects of its features on it; remember which native
+	// device NGX started on so Shutdown1 passes it back even if clear_native_context ran first.
+	std::atomic<ID3D11Device *> g_init_native_dev { nullptr };
 
 	// ---------------------------------------------------------------------------------------------
 
@@ -295,8 +299,8 @@ namespace
 		if (g_own_params != nullptr)
 			return g_own_params;
 		PFN_GetParams alloc = g_real.allocate_parameters.load();
-		if (alloc == nullptr && g_core.load() != nullptr && g_real_gpa.load() != nullptr)
-			alloc = reinterpret_cast<PFN_GetParams>(g_real_gpa.load()(g_core.load(), "NVSDK_NGX_D3D11_AllocateParameters"));
+		if (alloc == nullptr)
+			alloc = reinterpret_cast<PFN_GetParams>(forge::ngx_hook::core_proc("NVSDK_NGX_D3D11_AllocateParameters"));
 		if (alloc == nullptr || !succeeded(alloc(&g_own_params)))
 			g_own_params = nullptr;
 		return g_own_params;
@@ -307,8 +311,8 @@ namespace
 		if (g_own_params == nullptr)
 			return;
 		PFN_DestroyParams destroy = g_real.destroy_parameters.load();
-		if (destroy == nullptr && g_core.load() != nullptr && g_real_gpa.load() != nullptr)
-			destroy = reinterpret_cast<PFN_DestroyParams>(g_real_gpa.load()(g_core.load(), "NVSDK_NGX_D3D11_DestroyParameters"));
+		if (destroy == nullptr)
+			destroy = reinterpret_cast<PFN_DestroyParams>(forge::ngx_hook::core_proc("NVSDK_NGX_D3D11_DestroyParameters"));
 		if (destroy != nullptr)
 			destroy(g_own_params);
 		g_own_params = nullptr;
@@ -343,10 +347,10 @@ namespace
 		Parameter *p = own_params();
 		if (p == nullptr)
 		{
-			// r.eff keeps describing the live handle; the next settings change retries
 			set_error("NGX AllocateParameters unavailable; settings stay as created");
 			return;
 		}
+		vfn<void (*)(Parameter *)>(p, slot::reset)(p);
 		set_ui(p, name::width, r.in_w);
 		set_ui(p, name::height, r.in_h);
 		set_i(p, name::enable_output_subrects, r.output_subrects);
@@ -359,12 +363,10 @@ namespace
 		{
 			lock_guard g(g_stats_lock);
 			g_stats.creates++;
-			g_stats.last_create_result = res;
 		}
 		if (!succeeded(res) || h == nullptr)
 		{
 			set_error("DLSS re-create failed (0x%08X) for %ux%u -> %ux%u", res, r.in_w, r.in_h, e.out_w, e.out_h);
-			// r.eff keeps describing the live handle; the next settings change retries
 			publish(&r);
 			return;
 		}
@@ -447,7 +449,9 @@ namespace
 		f.h = r.out_h;
 		if (position == forge::nr::stage::before_upscaling)
 		{
-			get_d3d11(p, name::color, &f.image);
+			f.image = nullptr;
+			if (!succeeded(get_d3d11(p, name::color, &f.image)) || f.image == nullptr)
+				return false;
 			f.x = get_uint_or(p, name::color_subrect_x, 0);
 			f.y = get_uint_or(p, name::color_subrect_y, 0);
 			f.w = rw;
@@ -502,7 +506,7 @@ namespace
 	Result hk_optimal_settings(Parameter *p)
 	{
 		const PFN_OptimalSettingsCallback real = g_real.optimal.load();
-		if (real == nullptr)
+		if (real == nullptr || p == nullptr)
 			return result_fail;
 		const Result res = real(p);
 
@@ -617,21 +621,21 @@ namespace
 		{
 			set_error("NGX %s on the native device failed (0x%08X); NGX stays on ReShade's device", entry, r);
 			r = call(device);
-			g_init_native.store(false);
+			g_init_native_dev.store(nullptr);
 			return r;
 		}
-		g_init_native.store(native != device);
+		g_init_native_dev.store(native != device ? native : nullptr);
 		FORGE_LOG("NGX %s on the %s device (game %p, used %p): 0x%08X", entry, native != device ? "native" : "game's",
 			static_cast<void *>(device), static_cast<void *>(native), r);
 		return r;
 	}
 
-	Result hk_Init(unsigned long long app_id, const wchar_t *path, ID3D11Device *device, const void *info, int version)
+	Result hk_Init(unsigned long long app_id, const wchar_t *path, ID3D11Device *device, int version)
 	{
 		const PFN_Init real = g_real.init.load();
 		if (real == nullptr)
 			return result_fail;
-		return init_on_native("Init", device, [&](ID3D11Device *d) { return real(app_id, path, d, info, version); });
+		return init_on_native("Init", device, [&](ID3D11Device *d) { return real(app_id, path, d, version); });
 	}
 
 	Result hk_Init_Ext(unsigned long long app_id, const wchar_t *path, ID3D11Device *device, int version, const void *info)
@@ -663,8 +667,9 @@ namespace
 		lock_guard fg(g_feature_lock);
 		auto rec = std::make_unique<feature_record>();
 		snapshot(p, *rec);
-		const forge::settings s = forge::get_settings();
-		rec->generation = forge::feature_generation();
+		uint64_t gen = 0;
+		const forge::settings s = forge::get_settings(&gen);
+		rec->generation = gen;
 
 		char presets[64];
 		format_presets(presets, sizeof(presets), rec->presets);
@@ -699,7 +704,6 @@ namespace
 		{
 			lock_guard g(g_stats_lock);
 			g_stats.creates++;
-			g_stats.last_create_result = res;
 		}
 		if (!succeeded(res) || *out == nullptr)
 		{
@@ -717,13 +721,14 @@ namespace
 	}
 
 	// Logs the textures behind the game's DLSS inputs whenever the set changes (inside the evaluate, where they are alive)
-	void describe_inputs(const forge::ngx_hook::inputs &in)
+	void describe_inputs(ID3D11Resource *color, ID3D11Resource *depth, ID3D11Resource *motion, ID3D11Resource *output, DWORD thread)
 	{
 		static void *seen[4] = {};
-		void *now[4] = { in.color, in.depth, in.motion, in.output };
-		if (std::memcmp(seen, now, sizeof(now)) == 0)
+		ID3D11Resource *now[4] = { color, depth, motion, output };
+		void *ids[4] = { color, depth, motion, output };
+		if (std::memcmp(seen, ids, sizeof(ids)) == 0)
 			return;
-		std::memcpy(seen, now, sizeof(now));
+		std::memcpy(seen, ids, sizeof(ids));
 		const char *names[4] = { "color", "depth", "motion", "output" };
 		char line[512];
 		int n = 0;
@@ -731,14 +736,17 @@ namespace
 		{
 			D3D11_TEXTURE2D_DESC d = {};
 			ID3D11Texture2D *t = nullptr;
-			if (now[i] != nullptr && SUCCEEDED(static_cast<ID3D11Resource *>(now[i])->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&t))) && t != nullptr)
+			if (now[i] != nullptr && SUCCEEDED(now[i]->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&t))))
 			{
 				t->GetDesc(&d);
 				t->Release();
 			}
-			n += snprintf(line + n, sizeof(line) - n, "%s%s %p %ux%u f%d b0x%X", i == 0 ? "" : " | ", names[i], now[i], d.Width, d.Height, static_cast<int>(d.Format), d.BindFlags);
+			const int wrote = snprintf(line + n, sizeof(line) - static_cast<size_t>(n), "%s%s %p %ux%u f%d b0x%X",
+				i == 0 ? "" : " | ", names[i], ids[i], d.Width, d.Height, static_cast<int>(d.Format), d.BindFlags);
+			if (wrote > 0)
+				n = (std::min)(n + wrote, static_cast<int>(sizeof(line)) - 1);
 		}
-		FORGE_LOG("DLSS inputs (thread %lu): %s", in.thread, line);
+		FORGE_LOG("DLSS inputs (thread %lu): %s", thread, line);
 	}
 
 	Result evaluate(PFN_EvaluateFeature real, ID3D11DeviceContext *ctx, const Handle *h, const Parameter *cp, void *cb)
@@ -764,10 +772,11 @@ namespace
 
 		g_eval_serial.fetch_add(1, std::memory_order_relaxed);
 		g_eval_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
-		// The context the feature was created on; NR and re-created features follow it
+		// The context the DLSS feature was created on; NR and diagnostics use the native context when available
 		ID3D11DeviceContext *const run = rec->native ? unwrap(ctx) : ctx;
-		const forge::settings s = forge::get_settings();
-		const uint64_t gen = forge::feature_generation();
+		ID3D11DeviceContext *const native_run = rec->native ? run : unwrap(run);
+		uint64_t gen = 0;
+		const forge::settings s = forge::get_settings(&gen);
 		if (gen != rec->generation)
 		{
 			rec->generation = gen;
@@ -816,7 +825,7 @@ namespace
 			diagnostic_feature.generation = rec->generation; diagnostic_feature.recreates = rec->recreates;
 			std::memcpy(diagnostic_feature.game_presets, rec->presets, sizeof(rec->presets));
 			std::memcpy(diagnostic_feature.effective_presets, rec->eff.presets, sizeof(rec->eff.presets));
-			forge::motion_diagnostics::begin(unwrap(run), p, diagnostic_feature, s);
+			forge::motion_diagnostics::begin(native_run, p, diagnostic_feature, s);
 		}
 
 		const bool before_ran = run_nr(run, p, *rec, s, out, bx, by, rw, rh, true,
@@ -835,27 +844,18 @@ namespace
 		rec->nr_before_passes = s.nr.pass_count();
 		std::memcpy(rec->nr_display, display, sizeof(display));
 		const Result res = real(run, rec->live(), p, cb);
-		if (capturing) forge::motion_diagnostics::after_sr(unwrap(run), res, game_reset != 0 || touched_reset);
+		if (capturing) forge::motion_diagnostics::after_sr(native_run, res, game_reset != 0 || touched_reset);
 		if (!succeeded(res)) forge::nr::invalidate(g_eval_serial.load(std::memory_order_relaxed));
 		if (touched_reset)
 			set_i(p, name::reset, game_reset);
-		{
-			forge::ngx_hook::inputs in;
-			get_d3d11(p, name::color, reinterpret_cast<ID3D11Resource **>(&in.color));
-			get_d3d11(p, name::depth, reinterpret_cast<ID3D11Resource **>(&in.depth));
-			get_d3d11(p, name::motion_vectors, reinterpret_cast<ID3D11Resource **>(&in.motion));
-			in.output = out;
-			in.thread = GetCurrentThreadId();
-			describe_inputs(in);
-			lock_guard g(g_stats_lock);
-			in.evaluation = g_stats.evaluations + 1;
-			g_inputs = in;
-		}
+		ID3D11Resource *color = nullptr, *depth = nullptr, *motion = nullptr;
+		get_d3d11(p, name::color, &color);
+		get_d3d11(p, name::depth, &depth);
+		get_d3d11(p, name::motion_vectors, &motion);
+		describe_inputs(color, depth, motion, out, GetCurrentThreadId());
 		if (succeeded(res))
 		{
 			// The game's vectors for ReShade effects: at render size (MV low-res flag) or else at output size
-			ID3D11Resource *motion = nullptr;
-			get_d3d11(p, name::motion_vectors, &motion);
 			float sx = 1.0f, sy = 1.0f;
 			if (!succeeded(get_f(p, name::mv_scale_x, &sx)))
 				sx = 1.0f;
@@ -863,12 +863,12 @@ namespace
 				sy = 1.0f;
 			const bool low_res = (rec->flags & flag_mv_low_res) != 0;
 			const unsigned int mx = get_uint_or(p, name::mv_subrect_x, 0), my = get_uint_or(p, name::mv_subrect_y, 0);
-			const unsigned int mw = low_res ? guide_extent(motion, mx, rw, false) : rec->out_w;
-			const unsigned int mh = low_res ? guide_extent(motion, my, rh, true) : rec->out_h;
-			forge::motion::publish(run, motion, mx, my, mw, mh, sx, sy);
+			const unsigned int mw = guide_extent(motion, mx, low_res ? rw : rec->out_w, false);
+			const unsigned int mh = guide_extent(motion, my, low_res ? rh : rec->out_h, true);
+			forge::motion::publish(native_run, motion, mx, my, mw, mh, sx, sy);
 		}
 		run_nr(run, p, *rec, s, out, bx, by, rw, rh, succeeded(res), game_reset != 0 || touched_reset, forge::nr::stage::after_upscaling);
-		if (capturing) forge::motion_diagnostics::finish(unwrap(run), s, forge::nr::get_status());
+		if (capturing) forge::motion_diagnostics::finish(native_run, s, forge::nr::get_status());
 
 		record_render_size(*rec, rw, rh, jx, jy, touched_reset || game_reset != 0, res);
 		if (!succeeded(res))
@@ -918,15 +918,15 @@ namespace
 		return real(h);
 	}
 
-	void teardown(const char *why)
+	void teardown_locked(const char *why)
 	{
-		lock_guard fg(g_feature_lock);
 		const PFN_ReleaseFeature release = g_real.release_feature.load();
 		for (auto &r : g_features)
 			if (r->own_handle != nullptr && release != nullptr)
 				release(r->own_handle);
 		g_features.clear();
 		destroy_own_params();
+		forge::motion::release();
 		forge::motion_diagnostics::detach();
 		forge::nr::detach();
 		g_nr_on = false;
@@ -936,16 +936,21 @@ namespace
 
 	Result hk_Shutdown()
 	{
-		teardown("shutdown");
+		lock_guard fg(g_feature_lock);
+		teardown_locked("shutdown");
+		g_init_native_dev.store(nullptr);
 		const PFN_Shutdown real = g_real.shutdown.load();
 		return real != nullptr ? real() : result_fail;
 	}
 
-	Result hk_Shutdown1(ID3D11Device *device)
+	Result hk_Shutdown1(ID3D11Device *device, unsigned int *out_devices_left)
 	{
-		teardown("shutdown1");
+		lock_guard fg(g_feature_lock);
+		teardown_locked("shutdown1");
+		ID3D11Device *const init_dev = g_init_native_dev.exchange(nullptr);
+		ID3D11Device *const target = init_dev != nullptr ? init_dev : device;
 		const PFN_Shutdown1 real = g_real.shutdown1.load();
-		return real != nullptr ? real(g_init_native.load() ? unwrap(device) : device) : result_fail; // the device NGX started on
+		return real != nullptr ? real(target, out_devices_left) : result_fail;
 	}
 
 	// ---------------------------------------------------------------------------------------------
@@ -1240,31 +1245,47 @@ forge::ngx_hook::stats forge::ngx_hook::get_stats()
 
 void forge::ngx_hook::set_native_context(ID3D11DeviceContext *ctx)
 {
-	ID3D11DeviceContext *expected = nullptr;
-	if (g_native_ctx.compare_exchange_strong(expected, ctx))
+	if (ctx == nullptr)
+		return;
+	ID3D11Device *dev = nullptr;
+	ctx->GetDevice(&dev);
+	if (dev != nullptr)
+		dev->Release();
+	bool set = false;
+	bool other = false;
+	{
+		lock_guard g(g_native_lock);
+		if (g_native_ctx == nullptr)
+		{
+			g_native_ctx = ctx;
+			g_native_dev = dev;
+			set = true;
+		}
+		else if (g_native_ctx != ctx)
+		{
+			other = true;
+		}
+	}
+	if (set)
 		FORGE_LOG("native D3D11 context below ReShade: %p", static_cast<void *>(ctx));
-	else if (expected != ctx)
+	else if (other)
 		FORGE_LOG("a second D3D11 device (context %p); DLSS stays with the first one", static_cast<void *>(ctx));
 }
 
 void forge::ngx_hook::clear_native_context(ID3D11DeviceContext *ctx)
 {
-	ID3D11DeviceContext *expected = ctx;
-	if (g_native_ctx.compare_exchange_strong(expected, nullptr))
+	bool cleared = false;
+	{
+		lock_guard g(g_native_lock);
+		if (g_native_ctx == ctx)
+		{
+			g_native_ctx = nullptr;
+			g_native_dev = nullptr;
+			cleared = true;
+		}
+	}
+	if (cleared)
 		FORGE_LOG("native D3D11 context released by ReShade");
-}
-
-forge::ngx_hook::inputs forge::ngx_hook::last_inputs()
-{
-	AcquireSRWLockShared(&g_stats_lock);
-	inputs copy = g_inputs;
-	ReleaseSRWLockShared(&g_stats_lock);
-	return copy;
-}
-
-HMODULE forge::ngx_hook::core_module()
-{
-	return g_core.load();
 }
 
 FARPROC forge::ngx_hook::core_proc(const char *name)

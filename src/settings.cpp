@@ -1,6 +1,7 @@
 #include "settings.h"
 #include <windows.h>
 #include <atomic>
+#include <cmath>
 
 namespace
 {
@@ -9,10 +10,12 @@ namespace
 	std::atomic<uint64_t> s_generation { 1 };
 }
 
-forge::settings forge::get_settings()
+forge::settings forge::get_settings(uint64_t *generation)
 {
 	AcquireSRWLockShared(&s_lock);
 	settings copy = s_settings;
+	if (generation != nullptr)
+		*generation = s_generation.load(std::memory_order_relaxed);
 	ReleaseSRWLockShared(&s_lock);
 	return copy;
 }
@@ -20,6 +23,7 @@ forge::settings forge::get_settings()
 void forge::set_settings(const settings &s)
 {
 	settings n = s;
+	if (!std::isfinite(n.render_scale)) n.render_scale = 100.0f;
 	if (n.render_scale < 33.4f) n.render_scale = 33.4f;
 	if (n.render_scale > 100.0f) n.render_scale = 100.0f;
 	if (n.dsr_method > WINE_DSR_NEURAL) n.dsr_method = WINE_DSR_AUTO;
@@ -35,20 +39,14 @@ void forge::set_settings(const settings &s)
 		o.preset != n.preset ||
 		o.exposure != n.exposure;
 	s_settings = n;
-	ReleaseSRWLockExclusive(&s_lock);
-
 	if (recreate)
-		bump_feature_generation();
+		s_generation.fetch_add(1, std::memory_order_release);
+	ReleaseSRWLockExclusive(&s_lock);
 }
 
 uint64_t forge::feature_generation()
 {
 	return s_generation.load(std::memory_order_acquire);
-}
-
-void forge::bump_feature_generation()
-{
-	s_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 bool forge::wine()

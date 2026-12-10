@@ -164,8 +164,11 @@ float4 output_vs(uint id : SV_VertexID) : SV_Position
 #if defined(RESOLVE)
 float4 ReadScaled(Texture2D<float4> image, int2 pixel)
 {
-	float4 value = image.Load(int3(pixel, 0));
-	if (any(g_rect.zw != g_sizes.zw))
+	if (all(g_rect.zw == g_sizes.zw))
+	{
+		return image.Load(int3(pixel, 0));
+	}
+	else
 	{
 		float2 p = (float2(pixel) + 0.5) * float2(g_sizes.zw) / float2(g_rect.zw) - 0.5;
 		int2 lo = int2(floor(p)), top = int2(g_sizes.zw) - 1;
@@ -174,14 +177,14 @@ float4 ReadScaled(Texture2D<float4> image, int2 pixel)
 		float4 b = image.Load(int3(clamp(lo + int2(1, 0), int2(0, 0), top), 0));
 		float4 c = image.Load(int3(clamp(lo + int2(0, 1), int2(0, 0), top), 0));
 		float4 d = image.Load(int3(clamp(lo + 1, int2(0, 0), top), 0));
-		value = lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
+		return lerp(lerp(a, b, f.x), lerp(c, d, f.x), f.y);
 	}
-	return value;
 }
 
 float4 resolve(float4 position : SV_Position) : SV_Target
 {
 	int2 pixel = int2(position.xy);
+	if (g_modes.z == 0) return g_keep.Load(int3(pixel, 0));
 	float2 uv = position.xy / float2(g_rect.zw);
 	bool originalSide = false, divider = false, outside = false;
 	if (g_modes.w == 1)
@@ -198,7 +201,6 @@ float4 resolve(float4 position : SV_Position) : SV_Target
 		divider = abs(uv.x - g_compare.x) < 1.0 / g_rect.z;
 	}
 	float4 original = g_keep.Load(int3(pixel, 0));
-	if (g_modes.z == 0) return original;
 	float3 model = ReadScaled(g_model, pixel).rgb;
 	float3 shown = Finite3(model) ? Decode(model) : original.rgb;
 	if (g_modes.y == 1) shown = Decode(ReadScaled(g_proxy, pixel).rgb);

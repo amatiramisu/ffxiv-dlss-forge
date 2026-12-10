@@ -32,7 +32,7 @@ namespace forge
 		unsigned int dsr_w = 0, dsr_h = 0, dldsr_w = 0, dldsr_h = 0; // last mode chosen with each filter
 		unsigned int dsr_method = WINE_DSR_AUTO;
 		int dsr_smoothness = -1, dldsr_smoothness = -1; // -1 = filter default, see filter_smoothness()
-		bool indicator = false;      // NVIDIA DLSS on-screen indicator
+		bool indicator = false;      // Forge on-screen DLSS / DLSS 5 indicator
 		bool motion_capture = false; // session-only NGX metadata and GPU measurements
 		int motion_capture_test = 0;
 
@@ -51,10 +51,9 @@ namespace forge
 	// The game runs under Wine (the prefix has HKCU\Software\Wine); desktop modes are offered only there.
 	bool wine();
 
-	settings get_settings();
+	// Reads settings; when `generation` is non-null, returns the matching feature generation under the same lock.
+	settings get_settings(uint64_t *generation = nullptr);
 	// Stores new settings. Bumps the feature generation when a value that needs a DLSS feature re-create changed.
 	void set_settings(const settings &s);
 	uint64_t feature_generation();
-	// Forces a re-create of every live DLSS feature on its next evaluation.
-	void bump_feature_generation();
 }

@@ -40,7 +40,7 @@ namespace forge::motion_diagnostics
 		float values[regions][columns][4] = {};
 	};
 
-	// These calls share the NGX hook's feature lock. Source images are copied at their named stages.
+	// Except active(), get_status(), and last_measurement() (lock-free / own lock), calls share the NGX hook's feature lock.
 	void begin(ID3D11DeviceContext *ctx, const ngx::Parameter *parameters, const feature_info &feature, const settings &settings);
 	void after_sr(ID3D11DeviceContext *ctx, ngx::Result result, bool effective_reset);
 	void finish(ID3D11DeviceContext *ctx, const settings &settings, const nr::status &nr);

@@ -8,6 +8,7 @@
 #include <d3d11_1.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -35,6 +36,7 @@ namespace
 		case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
 		case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
 		case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+		case DXGI_FORMAT_R10G10B10A2_TYPELESS: return DXGI_FORMAT_R10G10B10A2_UNORM;
 		case DXGI_FORMAT_D32_FLOAT: case DXGI_FORMAT_R32_TYPELESS: return DXGI_FORMAT_R32_FLOAT;
 		case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_TYPELESS: return DXGI_FORMAT_R16_UNORM;
 		case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24G8_TYPELESS: return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
@@ -192,8 +194,11 @@ namespace
 		status st;
 	} g;
 	SRWLOCK status_lock = SRWLOCK_INIT;
+	std::atomic<bool> g_active { false };
 	status published_status;
 	measurement published_measurement;
+
+	void sync_active() { g_active.store(g.requested || g.st.active, std::memory_order_release); }
 
 	void publish()
 	{
@@ -343,8 +348,9 @@ namespace
 		const uint32_t header[] = { 1, sample_w, sample_h, sample_planes, 4, sample_interval };
 		fwrite(header, sizeof(header), 1, g.samples_file);
 		QueryPerformanceCounter(&g.start); QueryPerformanceFrequency(&g.frequency);
-		g.config_id = 0; g.event_id = 0; g.previous = {}; g.configuration.clear(); g.have_previous = false; g.saw_evaluate = false; g.current = 0;
+		g.present_id = 0; g.config_id = 0; g.event_id = 0; g.previous = {}; g.configuration.clear(); g.have_previous = false; g.saw_evaluate = false; g.current = 0;
 		g.st.active = true;
+		sync_active();
 		FORGE_LOG("motion capture started: %s (raw samples %ux%u every %u evaluations)", g.st.folder, sample_w, sample_h, sample_interval);
 		return true;
 	}
@@ -377,7 +383,7 @@ namespace
 			fprintf(g.regions_file, "%llu,%llu,%llu,%u", static_cast<unsigned long long>(slot.info.id), static_cast<unsigned long long>(slot.info.present), static_cast<unsigned long long>(slot.event), region);
 			const float n = v[0][0], ni = v[7][0], no = v[7][1], nf = v[7][2], nd = v[6][3];
 			const float values[] = { v[0][3], n, v[0][1], v[0][2], average(v[1][0],n), average(v[1][1],n), rms(v[1][2],n), rms(v[1][3],n),
-				average(v[2][0],n), average(v[2][1],n), rms(v[2][2],n), rms(v[2][3],n), n?v[3][0]:-1,n?v[3][1]:-1,n?v[3][2]:-1,n?v[3][3]:-1,v[4][0],v[4][1],v[4][2],v[4][3],
+				average(v[2][0],n), average(v[2][1],n), rms(v[2][2],n), rms(v[2][3],n), n?v[3][0]:-1,n?v[3][1]:-1,n?v[3][2]:-1,n?v[3][3]:-1,n?v[4][0]:-1,v[4][1],v[4][2],v[4][3],
 				average(v[5][0],ni),average(v[5][1],no),average(v[24][0],nf),rms(v[24][2],ni),rms(v[24][3],no),rms(v[24][1],nf),
 				average(v[6][0],nd),nd?v[6][1]:-1,nd?v[6][2]:-1,nd,v[27][3],ni?v[26][0]:-1,ni?v[26][1]:-1,no?v[26][2]:-1,no?v[26][3]:-1,nf?v[27][0]:-1,nf?v[27][1]:-1,v[27][2],
 				average(v[25][0],v[25][3]),average(v[25][1],v[25][3]),average(v[25][2],v[25][3]),average(v[5][2],v[5][3]),v[5][3] };
@@ -478,6 +484,7 @@ namespace
 		if (g.st.active) FORGE_LOG("motion capture finished: %s, %llu frames, %llu measured, %llu drops", g.st.folder,
 			static_cast<unsigned long long>(g.st.frames),static_cast<unsigned long long>(g.st.measured),static_cast<unsigned long long>(g.st.dropped));
 		g.st.active = false; g.in_flight = false; g.output_source = nullptr;
+		sync_active();
 		release_gpu(); publish();
 	}
 	void configure(const forge::settings &s)
@@ -486,10 +493,17 @@ namespace
 		g.requested = s.motion_capture;
 		if (g.requested)
 		{
-			if (!open_capture()) { close_capture(); issue("the capture directory or files could not be opened"); }
+			if (!open_capture())
+			{
+				g.requested = false;
+				g.st.folder[0] = 0;
+				close_capture();
+				issue("the capture directory or files could not be opened");
+			}
 			AcquireSRWLockExclusive(&status_lock); published_measurement = {}; ReleaseSRWLockExclusive(&status_lock);
 		}
 		else close_capture();
+		sync_active();
 		publish();
 	}
 	unsigned int uint_parameter(const Parameter *p, const char *key, unsigned int fallback = 0)
@@ -608,15 +622,19 @@ void forge::motion_diagnostics::begin(ID3D11DeviceContext *ctx, const Parameter 
 	f.resources[3].y = feature.output_subrects ? uint_parameter(p,name::output_subrect_y) : 0;
 	f.resources[3].requested_w = feature.effective_w; f.resources[3].requested_h = feature.effective_h;
 	f.resources[4].requested_w = f.resources[4].requested_h = 1;
-	f.resources[0].describe(input); f.resources[1].describe(motion); f.resources[2].describe(depth);
-	f.resources[3].describe(g.output_source); f.resources[4].describe(exposure);
 	f.gpu_ready = ensure_gpu(ctx);
 	if (f.gpu_ready)
 	{
 		f.input_ok = g.input[g.current].capture(g.device,ctx,input,f.resources[0]);
 		f.motion_ok = g.motion.capture(g.device,ctx,motion,f.resources[1]);
 		f.depth_ok = g.depth.capture(g.device,ctx,depth,f.resources[2]);
+		f.resources[3].describe(g.output_source);
 		f.exposure_ok = g.exposure.capture(g.device,ctx,exposure,f.resources[4]);
+	}
+	else
+	{
+		f.resources[0].describe(input); f.resources[1].describe(motion); f.resources[2].describe(depth);
+		f.resources[3].describe(g.output_source); f.resources[4].describe(exposure);
 	}
 }
 
@@ -668,7 +686,10 @@ void forge::motion_diagnostics::finish(ID3D11DeviceContext *ctx, const settings 
 		cb.depth_origin[0] = g.depth.origin_x; cb.depth_origin[1] = g.depth.origin_y;
 		if (f.numeric)
 		{
-			cb.scale[0] = f.mv_scale[0] / f.render_w; cb.scale[1] = f.mv_scale[1] / f.render_h;
+			const bool low = (f.feature.effective_flags & flag_mv_low_res) != 0;
+			const unsigned int mv_w = low ? f.render_w : (f.feature.effective_w ? f.feature.effective_w : f.render_w);
+			const unsigned int mv_h = low ? f.render_h : (f.feature.effective_h ? f.feature.effective_h : f.render_h);
+			cb.scale[0] = f.mv_scale[0] / mv_w; cb.scale[1] = f.mv_scale[1] / mv_h;
 			cb.scale[2] = f.mv_scale[0] / (std::max)(f.resources[1].desc.Width,1u); cb.scale[3] = f.mv_scale[1] / (std::max)(f.resources[1].desc.Height,1u);
 			cb.jitter[0] = f.jitter[0] / f.render_w; cb.jitter[1] = f.jitter[1] / f.render_h;
 			if (f.continuity == 0)
@@ -684,7 +705,7 @@ void forge::motion_diagnostics::finish(ID3D11DeviceContext *ctx, const settings 
 	}
 	if (!probe) { ++g.st.dropped; fprintf(g.notes,"probe_drop frame=%llu\n",static_cast<unsigned long long>(f.id)); }
 	frame_csv(nr,probe,probe != 0 && sampled);
-	g.previous = f; g.have_previous = f.input_ok && f.output_ok && succeeded(f.result);
+	g.previous = f; g.have_previous = f.input_ok && f.output_ok && f.numeric && succeeded(f.result);
 	g.current ^= 1; g.in_flight = false; g.output_source = nullptr;
 	if (f.id % 64 == 0) for (FILE *file : { g.frames,g.regions_file,g.samples_file,g.notes,g.surfaces }) fflush(file);
 	for (FILE *file : { g.frames,g.regions_file,g.samples_file,g.notes,g.surfaces }) if (ferror(file)) issue("capture file write failed; stop the capture and check disk space");
@@ -721,12 +742,13 @@ void forge::motion_diagnostics::after_effects(ID3D11DeviceContext *ctx, ID3D11Re
 
 bool forge::motion_diagnostics::active()
 {
-	return g.requested || g.st.active;
+	return g_active.load(std::memory_order_acquire);
 }
 
 void forge::motion_diagnostics::detach()
 {
-	close_capture(); g.requested = false;
+	g.requested = false;
+	close_capture();
 }
 
 forge::motion_diagnostics::status forge::motion_diagnostics::get_status()

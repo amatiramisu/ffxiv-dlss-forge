@@ -30,7 +30,20 @@ extern "C" __declspec(dllexport) const char *DESCRIPTION =
 namespace
 {
 	constexpr const char *section = "FFXIV_DLSS_FORGE";
+	constexpr const char *slider_keys[forge::nr::neural_slider_count] = {
+		"LightingBoost", "LocalShadows", "ToneCompression", "Detail", "Coolness", "Warmness"
+	};
 	bool g_registered = false;
+
+	float clamp_f(float v, float lo, float hi)
+	{
+		return v < lo ? lo : (v > hi ? hi : v);
+	}
+
+	int clamp_i(int v, int lo, int hi)
+	{
+		return v < lo ? lo : (v > hi ? hi : v);
+	}
 
 	float read_float(const char *key, float fallback)
 	{
@@ -40,7 +53,7 @@ namespace
 			return fallback;
 		char *end = nullptr;
 		const float v = std::strtof(buf, &end);
-		return end != buf ? v : fallback;
+		return end != buf && std::isfinite(v) ? v : fallback;
 	}
 
 	int read_int(const char *key, int fallback)
@@ -76,12 +89,19 @@ namespace
 		if (n != 7)
 			return;
 		const auto is_set = [](const char *f) { return f[0] != '\0' && std::strcmp(f, "-") != 0; };
+		const auto parse_f = [&](const char *f, float lo, float hi) -> float {
+			if (!is_set(f))
+				return NAN;
+			char *end = nullptr;
+			const float v = std::strtof(f, &end);
+			return end != f && std::isfinite(v) ? clamp_f(v, lo, hi) : NAN;
+		};
 		p.preset = is_set(field[0]) ? std::atoi(field[0]) : -1;
 		p.style = is_set(field[1]) ? std::atoi(field[1]) : -1;
-		p.intensity = is_set(field[2]) ? std::strtof(field[2], nullptr) : NAN;
-		p.structure = is_set(field[3]) ? std::strtof(field[3], nullptr) : NAN;
-		p.tone = is_set(field[4]) ? std::strtof(field[4], nullptr) : NAN;
-		p.skin = is_set(field[5]) ? std::strtof(field[5], nullptr) : NAN;
+		p.intensity = parse_f(field[2], 0.0f, 1.0f);
+		p.structure = parse_f(field[3], 0.0f, 1.0f);
+		p.tone = parse_f(field[4], 0.0f, 1.0f);
+		p.skin = parse_f(field[5], -1.0f, 1.0f);
 		p.auto_mask = is_set(field[6]) ? std::atoi(field[6]) : -1;
 	}
 
@@ -115,10 +135,10 @@ namespace
 		forge::nr::profile &b = c.pass[0];
 		b.preset = read_int("NRPreset", b.preset);
 		b.style = read_int("NRModel", b.style);
-		b.intensity = read_float("NRIntensity", b.intensity);
-		b.structure = read_float("NRStructure", b.structure);
-		b.tone = read_float("NRTone", b.tone);
-		b.skin = read_float("NRCharacterStructure", b.skin);
+		b.intensity = clamp_f(read_float("NRIntensity", b.intensity), 0.0f, 1.0f);
+		b.structure = clamp_f(read_float("NRStructure", b.structure), 0.0f, 1.0f);
+		b.tone = clamp_f(read_float("NRTone", b.tone), 0.0f, 1.0f);
+		b.skin = clamp_f(read_float("NRCharacterStructure", b.skin), -1.0f, 1.0f);
 		b.auto_mask = read_int("NRAutoMask", b.auto_mask);
 		for (unsigned int i = 1; i < forge::nr::max_passes; ++i)
 		{
@@ -126,34 +146,39 @@ namespace
 			snprintf(key, sizeof(key), "NRPass%u", i + 1);
 			read_profile(key, c.pass[i]);
 		}
-		for (forge::nr::profile &q : c.pass)
-			for (float *v : { &q.structure, &q.tone, &q.skin })
-				if (*v > 1.0f)
-					*v = 1.0f;
-		c.work_scale = read_float("NRModelResolution", c.work_scale);
-		c.paper_white = read_float("NRPaperWhite", c.paper_white);
+		c.work_scale = clamp_f(read_float("NRModelResolution", c.work_scale), 0.25f, 2.0f);
+		c.paper_white = clamp_f(read_float("NRPaperWhite", c.paper_white), 0.1f, 16.0f);
 		forge::nr::masking &m = c.mask;
 		m.enabled = read_int("NRMask", m.enabled ? 1 : 0) != 0;
-		m.blend = read_int("NRMaskBlend", m.blend);
-		const auto read_group = [&](const char *name, forge::nr::mask_group &g) {
+		m.blend = clamp_i(read_int("NRMaskBlend", m.blend), 0, 3);
+		const auto read_group = [&](const char *name, forge::nr::mask_group &g, bool switchable) {
 			char key[48];
-			snprintf(key, sizeof(key), "NRMask%s", name);
-			g.on = read_int(key, g.on ? 1 : 0) != 0;
+			if (switchable)
+			{
+				snprintf(key, sizeof(key), "NRMask%s", name);
+				g.on = read_int(key, g.on ? 1 : 0) != 0;
+			}
 			snprintf(key, sizeof(key), "NRMask%sStructure", name);
-			g.structure = read_float(key, g.structure);
+			g.structure = clamp_f(read_float(key, g.structure), 0.0f, 1.0f);
 			snprintf(key, sizeof(key), "NRMask%sTone", name);
-			g.tone = read_float(key, g.tone);
+			g.tone = clamp_f(read_float(key, g.tone), 0.0f, 1.0f);
 		};
-		read_group("Near", m.near_band);
-		read_group("Far", m.far_band);
-		read_group("Environment", m.environment);
-		m.near_end = read_float("NRMaskNearEnd", m.near_end);
-		m.far_start = read_float("NRMaskFarStart", m.far_start);
-		m.feather = read_float("NRMaskFeather", m.feather);
+		read_group("Near", m.near_band, true);
+		read_group("Far", m.far_band, true);
+		read_group("Environment", m.environment, false);
+		m.near_end = clamp_f(read_float("NRMaskNearEnd", m.near_end), 1.0f, 10000.0f);
+		m.far_start = clamp_f(read_float("NRMaskFarStart", m.far_start), 1.0f, 10000.0f);
+		m.feather = clamp_f(read_float("NRMaskFeather", m.feather), 0.0f, 2.0f);
 		c.apply = read_int("NRApply", c.apply ? 1 : 0) != 0;
-		c.compare = read_int("NRCompare", c.compare);
-		c.split = read_float("NRCompareSplit", c.split);
+		c.compare = clamp_i(read_int("NRCompare", c.compare), 0, 2);
+		c.split = clamp_f(read_float("NRCompareSplit", c.split), 0.0f, 1.0f);
 		c.swap = read_int("NRCompareSwap", c.swap ? 1 : 0) != 0;
+		for (unsigned int i = 0; i < forge::nr::neural_slider_count; ++i)
+		{
+			char key[48];
+			snprintf(key, sizeof(key), "NRSlider_%s", slider_keys[i]);
+			c.sliders.values[i] = clamp_f(read_float(key, c.sliders.values[i]), 0.0f, 2.0f);
+		}
 	}
 
 	// Mask preview and debug views are not saved
@@ -183,18 +208,21 @@ namespace
 		const forge::nr::masking &m = c.mask;
 		reshade::set_config_value(nullptr, section, "NRMask", m.enabled ? 1 : 0);
 		reshade::set_config_value(nullptr, section, "NRMaskBlend", m.blend);
-		const auto write_group = [&](const char *name, const forge::nr::mask_group &g) {
+		const auto write_group = [&](const char *name, const forge::nr::mask_group &g, bool switchable) {
 			char key[48];
-			snprintf(key, sizeof(key), "NRMask%s", name);
-			reshade::set_config_value(nullptr, section, key, g.on ? 1 : 0);
+			if (switchable)
+			{
+				snprintf(key, sizeof(key), "NRMask%s", name);
+				reshade::set_config_value(nullptr, section, key, g.on ? 1 : 0);
+			}
 			snprintf(key, sizeof(key), "NRMask%sStructure", name);
 			write_float(key, g.structure);
 			snprintf(key, sizeof(key), "NRMask%sTone", name);
 			write_float(key, g.tone);
 		};
-		write_group("Near", m.near_band);
-		write_group("Far", m.far_band);
-		write_group("Environment", m.environment);
+		write_group("Near", m.near_band, true);
+		write_group("Far", m.far_band, true);
+		write_group("Environment", m.environment, false);
 		write_float("NRMaskNearEnd", m.near_end);
 		write_float("NRMaskFarStart", m.far_start);
 		write_float("NRMaskFeather", m.feather);
@@ -202,6 +230,12 @@ namespace
 		reshade::set_config_value(nullptr, section, "NRCompare", c.compare);
 		write_float("NRCompareSplit", c.split);
 		reshade::set_config_value(nullptr, section, "NRCompareSwap", c.swap ? 1 : 0);
+		for (unsigned int i = 0; i < forge::nr::neural_slider_count; ++i)
+		{
+			char key[48];
+			snprintf(key, sizeof(key), "NRSlider_%s", slider_keys[i]);
+			write_float(key, c.sliders.values[i]);
+		}
 	}
 
 	void load_settings()
@@ -268,7 +302,7 @@ namespace
 		{ 66.7f, "Quality (66.7 %)" },
 		{ 58.0f, "Balanced (58 %)" },
 		{ 50.0f, "Performance (50 %)" },
-		{ 33.4f, "Ultra Performance (33.3 %)" },
+		{ 33.4f, "Ultra Performance (33.4 %)" },
 	};
 
 	void preset_text(char *buf, size_t size, const unsigned int p[6])
@@ -370,10 +404,10 @@ namespace
 	void network_tooltip()
 	{
 		const forge::nr::dll_info &d = forge::nr::snippet_info();
-		char tip[16 * 112 + 160];
-		size_t at = static_cast<size_t>(snprintf(tip, sizeof(tip), "DLSSNR.Hint.Render.Preset"));
-		if (d.found)
-			at += static_cast<size_t>(snprintf(tip + at, sizeof(tip) - at, "\nnvngx_dlssnr.dll %s", d.version[0] ? d.version : ""));
+		if (!d.found)
+			return;
+		char tip[16 * 112 + 128];
+		size_t at = static_cast<size_t>(snprintf(tip, sizeof(tip), "nvngx_dlssnr.dll%s%s", d.version[0] ? " " : "", d.version));
 		for (unsigned int i = 0; i < d.count && at < sizeof(tip); ++i)
 		{
 			const forge::nr::network &n = d.networks[i];
@@ -396,7 +430,7 @@ namespace
 			ImGui::PopStyleColor();
 	}
 
-	bool value_slider(const char *label, float &v, float inherited, float lo, float hi, const char *tip)
+	bool value_slider(const char *label, float &v, float inherited, float lo, float hi)
 	{
 		const bool inh = std::isnan(v);
 		float shown = inh ? inherited : v;
@@ -404,8 +438,6 @@ namespace
 		ImGui::SetNextItemWidth(nr_width);
 		const bool changed = snap_slider(label, &shown, lo, hi, "%.2f", ImGuiSliderFlags_AlwaysClamp);
 		dim_end(inh);
-		if (tip != nullptr)
-			ImGui::SetItemTooltip("%s", tip);
 		if (changed)
 			v = shown;
 		return changed;
@@ -427,7 +459,6 @@ namespace
 			v = shown;
 			changed = true;
 		}
-		ImGui::SetItemTooltip("DLSSNR.SkinStructureStrength. Range 0 to 1.");
 		ImGui::EndDisabled();
 		ImGui::SameLine();
 		if (ImGui::Checkbox("Same as Structure Intensity", &follow))
@@ -449,17 +480,16 @@ namespace
 	// The controls of one pass, the same for every pass
 	void draw_pass(forge::nr::config &c, unsigned int i, bool &changed)
 	{
-		forge::nr::config plain = c;
-		if (i > 0)
-			plain.pass[i] = forge::nr::profile {};
-		const forge::nr::tuning inh = plain.resolve(i);
 		const forge::nr::tuning now = c.resolve(i);
+		forge::nr::tuning inh = i == 0 ? now : c.resolve(0);
+		if (i > 0)
+			inh.tone = 0.0f;
 		forge::nr::profile &p = c.pass[i];
 
 		nr_heading("Global Controls");
-		changed |= value_slider("Intensity", p.intensity, inh.intensity, 0.0f, 1.0f, "DLSSNR.Intensity. 0 gives the DLSS frame. 1 gives the full model output.");
-		changed |= value_slider("Structure Intensity", p.structure, inh.structure, 0.0f, 1.0f, "DLSSNR.LocalStructureStrength. Range 0 to 1.");
-		changed |= value_slider("Tone Intensity", p.tone, inh.tone, 0.0f, 1.0f, "DLSSNR.LocalToneStrength. Range 0 to 1.");
+		changed |= value_slider("Intensity", p.intensity, inh.intensity, 0.0f, 1.0f);
+		changed |= value_slider("Structure Intensity", p.structure, inh.structure, 0.0f, 1.0f);
+		changed |= value_slider("Tone Intensity", p.tone, inh.tone, 0.0f, 1.0f);
 
 		nr_heading("Model Automask");
 		{
@@ -472,14 +502,13 @@ namespace
 				changed = true;
 			}
 			dim_end(inh_mask);
-			ImGui::SetItemTooltip("DLSSNR.UseAutoMask. The model finds characters. It applies Base Character to them.");
 		}
 		if (i == 0)
 		{
 			ImGui::SameLine();
 			ImGui::BeginDisabled(!now.auto_mask);
 			changed |= ImGui::Checkbox("Show Mask", &c.show_automask);
-			ImGui::SetItemTooltip("Shows the character mask of pass 1 in red. This uses one more model pass. Other passes stop while the mask shows.");
+			ImGui::SetItemTooltip("Pass 1 character mask in red (pauses later passes).");
 			ImGui::EndDisabled();
 		}
 		ImGui::BeginDisabled(!now.auto_mask);
@@ -497,9 +526,6 @@ namespace
 			ImGui::SameLine();
 			style_changed |= ImGui::RadioButton("Model C", &style, 2);
 			dim_end(inh_style);
-			ImGui::SameLine();
-			ImGui::TextDisabled("(?)");
-			ImGui::SetItemTooltip("DLSSNR.Style");
 			if (style_changed)
 			{
 				p.style = style;
@@ -528,14 +554,11 @@ namespace
 			c.reset_pass(i);
 			changed = true;
 		}
-		ImGui::SetItemTooltip("%s", i == 0 ?
-			"Default network, Model A, Intensity 1, Structure Intensity 1, Tone Intensity 1, Automask on. Base Character follows Structure Intensity. Later passes inherit the reset values where inheritance is selected." :
-			"Restores inheritance from pass 1. Tone Intensity returns to 0.");
 	}
 
 	// One row of the Developer Masking table: the group's switch, its structure and tone values, and an
 	// optional distance control
-	bool mask_row(const char *name, forge::nr::mask_group &g, bool switchable, float *distance, const char *distance_label, const char *tip)
+	bool mask_row(const char *name, forge::nr::mask_group &g, bool switchable, float *distance, const char *distance_label)
 	{
 		bool changed = false;
 		ImGui::PushID(name);
@@ -545,8 +568,6 @@ namespace
 			changed |= ImGui::Checkbox(name, &g.on);
 		else
 			ImGui::TextUnformatted(name);
-		if (tip != nullptr)
-			ImGui::SetItemTooltip("%s", tip);
 		ImGui::BeginDisabled(!g.on);
 		ImGui::TableSetColumnIndex(1);
 		ImGui::SetNextItemWidth(-FLT_MIN);
@@ -564,6 +585,40 @@ namespace
 		ImGui::EndDisabled();
 		ImGui::PopID();
 		return changed;
+	}
+
+	void draw_neural_sliders(forge::nr::config &c, bool &changed)
+	{
+		if (!ImGui::TreeNode("Neural sliders"))
+			return;
+
+		static constexpr const char *slider_labels[forge::nr::neural_slider_count] = {
+			"Lighting Boost",
+			"Local Shadows",
+			"Tone Compression",
+			"Detail",
+			"Coolness",
+			"Warmness",
+		};
+		for (unsigned int i = 0; i < forge::nr::neural_slider_count; ++i)
+		{
+			int pct = static_cast<int>(std::lround(c.sliders.values[i] * 100.0f));
+			ImGui::SetNextItemWidth(420.0f);
+			if (ImGui::SliderInt(slider_labels[i], &pct, 0, 200, "%d %%", ImGuiSliderFlags_AlwaysClamp))
+			{
+				c.sliders.values[i] = static_cast<float>(pct) / 100.0f;
+				changed = true;
+			}
+		}
+
+		ImGui::BeginDisabled(c.sliders.is_default());
+		if (ImGui::Button("Reset sliders"))
+		{
+			c.sliders.reset();
+			changed = true;
+		}
+		ImGui::EndDisabled();
+		ImGui::TreePop();
 	}
 
 	// True while the model produced a frame within the last second; the status keeps the values of its last frame
@@ -620,7 +675,6 @@ namespace
 			c.reset_defaults();
 			changed = true;
 		}
-		ImGui::SetItemTooltip("Restores all DLSS 5 controls and all 30 pass profiles. DLSS 5 off, one pass, After upscaling, temporal input on, model resolution 100%%. Clears masks, comparison views and Frame log. Keeps the environment-selected backend.");
 
 		ImGui::BeginDisabled(!c.enabled);
 		int position = static_cast<int>(c.selected_stage());
@@ -630,12 +684,10 @@ namespace
 			c.position = static_cast<forge::nr::stage>(position);
 			changed = true;
 		}
-		ImGui::SetItemTooltip("Before: processes the DLSS input. After: processes the DLSS output. Present: processes the finished game image right before the game draws its UI, after the effects REST renders there.");
+		ImGui::SetItemTooltip("Present runs before the game UI (after REST pre-UI effects).");
 		const uint64_t input_effects = forge::ngx_hook::effects_in_dlss_input();
 		if (c.selected_stage() != forge::nr::stage::present && input_effects != 0 && GetTickCount64() - input_effects < 2000)
-			ImGui::TextColored(colour_issue, "ReShade effects reach the DLSS input in some frames, so this stage processes them then.\n"
-				"An add-on renders them before DLSS, such as a REST group on the game's last tonemap pass (\"UI 2\")\n"
-				"with all techniques. Switch that group to selected techniques, or use Present.");
+			ImGui::TextColored(colour_issue, "ReShade effects reach DLSS input (e.g. a REST group on the last tonemap pass). Limit that group or use Present.");
 
 		int passes = static_cast<int>(c.pass_count());
 		ImGui::SetNextItemWidth(nr_width);
@@ -644,7 +696,6 @@ namespace
 			c.passes = static_cast<unsigned int>(passes);
 			changed = true;
 		}
-		ImGui::SetItemTooltip("Each pass is one more model. It uses the output of the pass before it.");
 		ImGui::SameLine();
 		if (ImGui::Checkbox("Up to 30", &c.unlock_passes))
 		{
@@ -668,12 +719,13 @@ namespace
 			ImGui::EndTabBar();
 		}
 
-		// Developer Masking
+		ImGui::Spacing();
+		draw_neural_sliders(c, changed);
+
 		nr_heading("Developer Masking");
 		forge::nr::masking &m = c.mask;
 		changed |= ImGui::Checkbox("Developer masking", &m.enabled);
-		ImGui::SetItemTooltip("DLSSNR.ControlMask. Forge makes the mask from the game depth. Each group sets the structure and tone values of its pixels.\n"
-			"The model multiplies these values with the values of the pass. The mask applies to all passes.");
+		ImGui::SetItemTooltip("Depth mask multiplying pass structure and tone.");
 		ImGui::SameLine();
 		ImGui::BeginDisabled(!m.enabled);
 		changed |= ImGui::Checkbox("Show Masks", &m.show);
@@ -681,7 +733,6 @@ namespace
 		ImGui::SameLine();
 		ImGui::SetNextItemWidth(220.0f);
 		changed |= ImGui::Combo("##blend", &m.blend, "Mask only (automask off)\0Average with automask\0Minimum with automask\0Maximum with automask\0", -1);
-		ImGui::SetItemTooltip("DLSSNR.MaskBlendMode. 0 replaces the automask. 1 averages, 2 takes the minimum, 3 takes the maximum.");
 		if (ImGui::BeginTable("##groups", 4, ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthFixed, 150.0f);
@@ -689,25 +740,22 @@ namespace
 			ImGui::TableSetupColumn("Tone", ImGuiTableColumnFlags_WidthStretch, 1.0f);
 			ImGui::TableSetupColumn("Distance", ImGuiTableColumnFlags_WidthStretch, 1.0f);
 			ImGui::TableHeadersRow();
-			changed |= mask_row("Near", m.near_band, true, &m.near_end, "up to %.0f", "Pixels closer than the distance.");
-			changed |= mask_row("Far", m.far_band, true, &m.far_start, "from %.0f", "Pixels farther than the distance.");
-			changed |= mask_row("Environment", m.environment, false, nullptr, nullptr, "All other pixels.");
+			changed |= mask_row("Near", m.near_band, true, &m.near_end, "up to %.0f");
+			changed |= mask_row("Far", m.far_band, true, &m.far_start, "from %.0f");
+			changed |= mask_row("Environment", m.environment, false, nullptr, nullptr);
 			ImGui::EndTable();
 		}
 		ImGui::SetNextItemWidth(nr_width);
 		changed |= snap_slider("Band feather", &m.feather, 0.0f, 2.0f, "%.2f octaves", ImGuiSliderFlags_AlwaysClamp);
-		ImGui::SetItemTooltip("Edge width of the bands, in octaves of distance.");
 		ImGui::EndDisabled();
 
 		if (ImGui::TreeNode("Input and resolution"))
 		{
 			changed |= ImGui::Checkbox("Motion-guided history", &c.temporal);
-			ImGui::SetItemTooltip("Uses the game motion vectors for NVIDIA temporal history. Off selects colour-only evaluation.");
 			if (st.hdr)
 			{
 				ImGui::SetNextItemWidth(nr_width);
 				changed |= ImGui::SliderFloat("Paper white", &c.paper_white, 0.1f, 16.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
-				ImGui::SetItemTooltip("The scene value that the model shows as white.");
 			}
 			float pct = c.work_scale * 100.0f;
 			ImGui::SetNextItemWidth(nr_width);
@@ -716,14 +764,13 @@ namespace
 				c.work_scale = pct / 100.0f;
 				changed = true;
 			}
-			ImGui::SetItemTooltip("100%% preserves the model output pixel for pixel. Other sizes resize the model output to the selected stage image.");
 			ImGui::TreePop();
 		}
 
 		if (ImGui::TreeNode("Compare and inspect"))
 		{
 			changed |= ImGui::Checkbox("Apply model", &c.apply);
-			ImGui::SetItemTooltip("Off shows the original stage image. The model continues to run.");
+			ImGui::SetItemTooltip("Off shows the original frame while the model still runs.");
 			ImGui::SetNextItemWidth(nr_width);
 			changed |= ImGui::Combo("Compare", &c.compare, "Off\0Side by side\0Wipe\0", -1);
 			if (c.compare != 0)
@@ -814,7 +861,7 @@ namespace
 		{
 			if (i != WINE_DSR_OFF) ImGui::SameLine();
 			ImGui::BeginDisabled(i == WINE_DSR_NEURAL && !neural);
-			if (ImGui::RadioButton(names[i - WINE_DSR_OFF], method == i))
+			if (ImGui::RadioButton(names[i - WINE_DSR_OFF], method == i) && method != i)
 			{
 				remember();
 				method = i;
@@ -834,7 +881,7 @@ namespace
 			}
 			ImGui::EndDisabled();
 			if (i == WINE_DSR_NEURAL && !neural && ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
-				ImGui::SetTooltip("DL-DSR needs a supported NVIDIA device. Proton Wineland FFXIV releases include the assets. Source builds need user-provided assets before the game starts.");
+				ImGui::SetTooltip("Needs a supported NVIDIA GPU and DL-DSR assets\n(included in Proton Wineland FFXIV releases).");
 		}
 
 		bool valid = method == WINE_DSR_OFF, larger = false;
@@ -849,6 +896,7 @@ namespace
 			snprintf(text, size, "%u x %u - %.2fx", w, h, factor);
 		};
 		if (method == WINE_DSR_OFF) snprintf(preview, sizeof(preview), "Native");
+		else if (width == 0 || height == 0) snprintf(preview, sizeof(preview), "Unavailable");
 		else
 		{
 			resolution_text(preview, sizeof(preview), width, height);
@@ -882,7 +930,6 @@ namespace
 			ImGui::EndCombo();
 		}
 		ImGui::EndDisabled();
-		ImGui::SetItemTooltip("Pixel-count factors of the physical display. The game uses Borderless Windowed mode.");
 
 		smooth_active = false;
 		if (live)
@@ -897,8 +944,8 @@ namespace
 				(method == WINE_DSR_NEURAL ? s.dldsr_smoothness : s.dsr_smoothness) = smoothness;
 				changed = true;
 			}
-			ImGui::SetItemTooltip("%s Changes apply when you release the slider.", method == WINE_DSR_NEURAL ?
-				"Higher values reduce native sharpening." : "Higher values broaden the Gaussian filter.");
+			ImGui::SetItemTooltip("%s", method == WINE_DSR_NEURAL ?
+				"Higher reduces sharpening; applies on release." : "Higher softens the filter; applies on release.");
 			ImGui::EndDisabled();
 		}
 
@@ -913,10 +960,13 @@ namespace
 				s.desktop_h = height;
 				s.dsr_w = last[WINE_DSR_GAUSSIAN].w;
 				s.dsr_h = last[WINE_DSR_GAUSSIAN].h;
-				s.dsr_smoothness = last[WINE_DSR_GAUSSIAN].smoothness;
 				s.dldsr_w = last[WINE_DSR_NEURAL].w;
 				s.dldsr_h = last[WINE_DSR_NEURAL].h;
-				s.dldsr_smoothness = last[WINE_DSR_NEURAL].smoothness;
+				if (live)
+				{
+					s.dsr_smoothness = last[WINE_DSR_GAUSSIAN].smoothness;
+					s.dldsr_smoothness = last[WINE_DSR_NEURAL].smoothness;
+				}
 				changed = true;
 				pending = false;
 			}
@@ -934,13 +984,15 @@ namespace
 		else if (ds.switched && !ds.borderless)
 			ImGui::TextColored(colour_issue, "The game needs Borderless Windowed mode.");
 		else if (wanted_w && (ds.current.w != wanted_w || ds.current.h != wanted_h ||
-			 ds.buffer_w != wanted_w || ds.buffer_h != wanted_h))
+			 (ds.borderless && (ds.buffer_w != wanted_w || ds.buffer_h != wanted_h))))
 			ImGui::TextDisabled("Updating game output");
 		else if (!live)
 		{
 			if (ds.attached && !larger)
 				ImGui::TextDisabled("%ls lists no mode above %u x %u", ds.device, ds.native.w, ds.native.h);
 		}
+		else if (ds.dsr.reason == WINE_DSR_WAITING)
+			ImGui::TextDisabled("Waiting for presentation");
 		else if (ds.dsr.reason != WINE_DSR_READY && ds.dsr.reason != WINE_DSR_NATIVE && ds.dsr.reason != WINE_DSR_DISABLED)
 			ImGui::TextColored(colour_issue, "%s: %s", ds.dsr.active_method == WINE_DSR_GAUSSIAN ? "DSR fallback" : "Downsampling unavailable",
 				forge::desktop::dsr_reason(ds.dsr.reason));
@@ -966,17 +1018,7 @@ namespace
 		wchar_t path[MAX_PATH] = {};
 		if (m == nullptr || GetModuleFileNameW(m, path, MAX_PATH) == 0)
 			return "";
-		DWORD handle = 0;
-		const DWORD n = GetFileVersionInfoSizeW(path, &handle);
-		if (n == 0)
-			return "";
-		std::vector<uint8_t> buf(n);
-		VS_FIXEDFILEINFO *info = nullptr;
-		UINT len = 0;
-		if (!GetFileVersionInfoW(path, 0, n, buf.data()) || !VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void **>(&info), &len) || info == nullptr)
-			return "";
-		snprintf(version, sizeof(version), "%u.%u.%u", static_cast<unsigned>(HIWORD(info->dwFileVersionMS)), static_cast<unsigned>(LOWORD(info->dwFileVersionMS)),
-			static_cast<unsigned>(HIWORD(info->dwFileVersionLS)));
+		forge::nr::read_file_version(path, version, sizeof(version));
 		return version;
 	}
 
@@ -1004,16 +1046,22 @@ namespace
 		{
 			snprintf(line1, sizeof(line1), "DLSS %s  no feature", dlss_version());
 		}
-		if (s.guest_mode)
-			snprintf(line2, sizeof(line2), "Guest mode  external neural rendering");
-		else if (ns.active)
+		if (s.enabled)
 		{
-			const char *network = ns.pass[0].network[0] ? ns.pass[0].network : "?";
-			snprintf(line2, sizeof(line2), "DLSS 5  %.40s  %u pass%s  %u x %u  %.1f ms", network, ns.passes, ns.passes == 1 ? "" : "es", ns.work_w, ns.work_h, ns.gpu_ms);
-		}
-		else if (s.nr.enabled)
-		{
-			snprintf(line2, sizeof(line2), "DLSS 5  %s", ns.failed ? ns.reason : "starting");
+			if (s.guest_mode)
+				snprintf(line2, sizeof(line2), "Guest mode  external neural rendering");
+			else if (ns.active)
+			{
+				const char *network = ns.pass[0].network[0] ? ns.pass[0].network : "?";
+				char timing[32] = "";
+				if (ns.gpu_ms >= 0.0)
+					snprintf(timing, sizeof(timing), "  %.1f ms", ns.gpu_ms);
+				snprintf(line2, sizeof(line2), "DLSS 5  %.40s  %u pass%s  %u x %u%s", network, ns.passes, ns.passes == 1 ? "" : "es", ns.work_w, ns.work_h, timing);
+			}
+			else if (s.nr.enabled)
+			{
+				snprintf(line2, sizeof(line2), "DLSS 5  %s", ns.failed ? ns.reason : "starting");
+			}
 		}
 		ImDrawList *dl = ImGui::GetForegroundDrawList(nullptr);
 		if (dl == nullptr)
@@ -1034,7 +1082,8 @@ namespace
 
 	void draw_overlay(reshade::api::effect_runtime *)
 	{
-		forge::settings s = forge::get_settings();
+		const forge::settings before = forge::get_settings();
+		forge::settings s = before;
 		const forge::ngx_hook::stats st = forge::ngx_hook::get_stats();
 		bool changed = false;
 
@@ -1043,18 +1092,19 @@ namespace
 		ImGui::SeparatorText("DLSS");
 
 		changed |= ImGui::Checkbox("Forge active", &s.enabled);
-		ImGui::SetItemTooltip("Off: the game DLSS calls go through without change.");
 		ImGui::SameLine();
 		if (!st.hooked)
 			ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "NGX hook not installed. See ffxiv-dlss-forge.log.");
+		else if (!s.enabled)
+			ImGui::TextDisabled("off");
 		else if (!st.feature.valid)
 			ImGui::TextDisabled("waiting for DLSS. Select NVIDIA DLSS in Graphics Settings.");
 		else
-			ImGui::TextColored(ImVec4(0.55f, 0.9f, 0.55f, 1.0f), "active");
+			ImGui::TextColored(colour_ok, "active");
 
 		ImGui::BeginDisabled(!s.enabled);
 		changed |= ImGui::Checkbox("Guest mode", &s.guest_mode);
-		ImGui::SetItemTooltip("Delegate neural rendering to another NGX-aware add-on. Forge keeps the DLSS/DLAA, resolution, preset and exposure controls.");
+		ImGui::SetItemTooltip("Leaves DLSS 5 to another add-on; keeps DLSS/DLAA controls.");
 
 		ImGui::SeparatorText("Render resolution");
 		int lock = static_cast<int>(s.lock);
@@ -1079,7 +1129,8 @@ namespace
 			lock = 2;
 			changed = true;
 		}
-		ImGui::SetItemTooltip("Render size as a percentage of the output size.");
+		const bool scale_active = ImGui::IsItemActive();
+		const bool scale_released = ImGui::IsItemDeactivatedAfterEdit();
 		changed |= ImGui::RadioButton("Game decides (in-game scale + dynamic resolution)", &lock, 0);
 		s.lock = static_cast<forge::render_lock>(lock);
 		if (st.feature.valid && (st.render_w != st.feature.eff_out_w || st.render_h != st.feature.eff_out_h))
@@ -1105,23 +1156,34 @@ namespace
 		}
 
 		changed |= ImGui::Checkbox("DLSS on-screen indicator", &s.indicator);
-		ImGui::SetItemTooltip("Shows DLSS and DLSS 5 data at the bottom left, after the effects. The NVIDIA indicator stays off.");
 
 		ImGui::EndDisabled();
 
-		if (s.guest_mode)
+		if (s.enabled && s.guest_mode)
 			ImGui::TextDisabled("Guest mode: neural rendering is handled by the external add-on.");
 		ImGui::BeginDisabled(!s.enabled || s.guest_mode);
 		draw_nr(s.nr, changed);
 		ImGui::EndDisabled();
 		ImGui::Spacing();
+		static bool pending_scale_resetup = false;
 		if (changed)
 		{
-			const forge::settings before = forge::get_settings();
 			forge::set_settings(s);
 			save_settings(forge::get_settings());
-			if (before.lock != s.lock || before.render_scale != s.render_scale || before.enabled != s.enabled)
+			if (before.lock != s.lock || before.enabled != s.enabled || (!scale_active && before.render_scale != s.render_scale))
+			{
+				pending_scale_resetup = false;
 				forge::desktop::resetup();
+			}
+			else if (scale_active && before.render_scale != s.render_scale)
+			{
+				pending_scale_resetup = true;
+			}
+		}
+		if (pending_scale_resetup && (scale_released || !scale_active))
+		{
+			pending_scale_resetup = false;
+			forge::desktop::resetup();
 		}
 
 		if (ImGui::TreeNode("Diagnostics"))
@@ -1151,7 +1213,7 @@ namespace
 			char buf[160];
 			if (f.valid)
 			{
-				float lo = 1000.0f, hi = 0.0f;
+				float lo = st.history_count > 0 ? 1000.0f : 0.0f, hi = 0.0f;
 				for (int i = 0; i < st.history_count; ++i)
 				{
 					const float v = st.history[(st.history_pos - 1 - i + forge::ngx_hook::history_size) % forge::ngx_hook::history_size];
@@ -1199,14 +1261,14 @@ namespace
 				st.jitter_x, st.jitter_y, st.last_result);
 			ImGui::TextDisabled("NGX core       %s (%u entry points routed%s)", st.core_path[0] ? st.core_path : "not loaded yet", st.resolved, st.callback_wrapped ? ", size query wrapped" : "");
 			if (st.last_error[0] != '\0')
-				ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.35f, 1.0f), "Last issue: %s", st.last_error);
+				ImGui::TextColored(colour_issue, "Last issue: %s", st.last_error);
 
 			ImGui::Spacing();
 			if (ImGui::TreeNode("Debug"))
 			{
 				forge::settings d = forge::get_settings();
 				bool debug_changed = ImGui::Checkbox("Motion capture", &d.motion_capture);
-				ImGui::SetItemTooltip("Records FFXIV's NGX parameters, motion measurements, reprojection errors and image samples into forge-captures. Copies use extra GPU memory while enabled. Nothing runs while it is off. This switch lasts for this session.");
+				ImGui::SetItemTooltip("Captures diagnostics into forge-captures (session only).");
 				ImGui::SetNextItemWidth(260.0f);
 				debug_changed |= ImGui::Combo("Capture test", &d.motion_capture_test,
 					"Static scene\0Camera pan\0Moving character\0Resolution change\0DLSS upscaling\0NR comparison\0ReShade comparison\0Other\0");
@@ -1319,9 +1381,6 @@ namespace
 			forge::desktop::attach(static_cast<HWND>(swapchain->get_hwnd()));
 	}
 
-	// After ReShade's effects and overlay. ReShade (MSVC) returns structures through a hidden pointer and this
-	// GNU-ABI build expects them in RAX, so ReShade methods returning api:: structures are never called; the
-	// back buffer comes from the native swapchain.
 	uint64_t g_bound_motion = UINT64_MAX; // generation of the motion vector views ReShade binds; a new runtime binds again
 
 	// Present-stage DLSS 5 keeps one order with ReShade's effects in every frame. With game UI, the model runs right
@@ -1361,7 +1420,7 @@ namespace
 		g_logged_path = -1;
 		static const char *const names[] = { "before upscaling (DLSS input)", "after upscaling (DLSS output)", "present" };
 		if (on)
-			FORGE_LOG("DLSS 5 on: stage %s, %u pass%s", names[stage < 0 || stage > 2 ? 1 : stage], passes, passes == 1 ? "" : "es");
+			FORGE_LOG("DLSS 5 on: stage %s, %u pass%s", names[stage], passes, passes == 1 ? "" : "es");
 		else
 			FORGE_LOG("DLSS 5 off");
 	}
@@ -1443,7 +1502,6 @@ namespace
 	// the game then draws its UI over the result. Frames without a UI draw keep the Present stage in the present callback.
 	std::atomic<reshade::api::command_list *> g_immediate { nullptr }; // the game's immediate context (ReShade's command list)
 	std::atomic<bool> g_imm_ui { false };           // a UI pixel shader is bound on the immediate context
-	std::atomic<uint64_t> g_imm_rtv { 0 };          // render target 0 bound on the immediate context
 	std::atomic<bool> g_before_ui_armed { false };  // the Present stage is selected
 	std::atomic<bool> g_scrgb { false };            // the swapchain's colour space is scRGB
 	std::atomic<uint32_t> g_bb_w { 0 }, g_bb_h { 0 }; // swapchain size; the UI target matches it
@@ -1458,7 +1516,7 @@ namespace
 	bool frame_had_ui(uint64_t eval)
 	{
 		for (const std::atomic<uint64_t> &e : g_ui_evals)
-			if (e.load(std::memory_order_relaxed) == eval)
+			if (e.load(std::memory_order_acquire) == eval)
 				return true;
 		return false;
 	}
@@ -1478,7 +1536,7 @@ namespace
 		static std::atomic<bool> logged { false };
 		if (!logged.exchange(true))
 			FORGE_LOG("the game writes the swapchain image by %s on its render thread (thread %lu, immediate context)", how, GetCurrentThreadId());
-		g_bb_frame.store(forge::ngx_hook::evaluation_serial(), std::memory_order_relaxed);
+		g_bb_frame.store(forge::ngx_hook::evaluation_serial(), std::memory_order_release);
 	}
 	std::atomic<DWORD> g_render_thread { 0 };
 	std::atomic<uint32_t> g_deferred_ui_binds { 0 }; // UI shaders bound in deferred command lists (diagnostics)
@@ -1519,7 +1577,6 @@ namespace
 		if (cmd_list != g_immediate.load(std::memory_order_relaxed))
 			return;
 		const uint64_t rtv = count != 0 && rtvs != nullptr ? rtvs[0].handle : 0;
-		g_imm_rtv.store(rtv, std::memory_order_relaxed);
 		if (rtv == 0 || !g_before_ui_armed.load(std::memory_order_relaxed) || GetCurrentThreadId() != forge::ngx_hook::evaluate_thread())
 			return;
 		ID3D11Resource *resource = nullptr;
@@ -1554,11 +1611,16 @@ namespace
 		const uint64_t eval = forge::ngx_hook::evaluation_serial();
 		if (eval == 0 || eval == g_before_ui_eval.load(std::memory_order_relaxed))
 			return;
-		const uint64_t rtv = g_imm_rtv.load(std::memory_order_relaxed);
-		if (rtv == 0)
+		auto *ctx = reinterpret_cast<ID3D11DeviceContext *>(cmd_list->get_native());
+		if (ctx == nullptr)
+			return;
+		ID3D11RenderTargetView *rtv = nullptr;
+		ctx->OMGetRenderTargets(1, &rtv, nullptr);
+		if (rtv == nullptr)
 			return;
 		ID3D11Resource *image = nullptr;
-		reinterpret_cast<ID3D11RenderTargetView *>(rtv)->GetResource(&image);
+		rtv->GetResource(&image);
+		rtv->Release();
 		if (image == nullptr)
 			return;
 		D3D11_TEXTURE2D_DESC d = {};
@@ -1570,17 +1632,16 @@ namespace
 		}
 		if (d.Width != 0 && d.Width == g_bb_w.load(std::memory_order_relaxed) && d.Height == g_bb_h.load(std::memory_order_relaxed) && d.SampleDesc.Count == 1)
 		{
-			g_before_ui_eval.store(eval, std::memory_order_relaxed);
-			g_ui_evals[g_ui_eval_next.fetch_add(1, std::memory_order_relaxed) % 4].store(eval, std::memory_order_relaxed);
+			g_ui_evals[g_ui_eval_next.fetch_add(1, std::memory_order_relaxed) % 4].store(eval, std::memory_order_release);
 			g_render_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
 			// Add-on effects after this frame's DLSS evaluate are in the image ahead of the model
 			g_ui_effects_first.store(g_effects_eval.load(std::memory_order_relaxed) == eval ? 1 : 0, std::memory_order_relaxed);
+			g_before_ui_eval.store(eval, std::memory_order_release);
 			static std::atomic<bool> logged { false };
 			if (!logged.exchange(true))
 				FORGE_LOG("Present stage: the game draws its UI into %s",
 					reinterpret_cast<uint64_t>(image) == g_bb_resource.load(std::memory_order_relaxed) ? "the swapchain image" : "a swapchain-sized image of its own");
-			forge::ngx_hook::run_before_ui(reinterpret_cast<ID3D11DeviceContext *>(cmd_list->get_native()), image,
-				g_scrgb.load(std::memory_order_relaxed), eval);
+			forge::ngx_hook::run_before_ui(ctx, image, g_scrgb.load(std::memory_order_relaxed), eval);
 		}
 		else
 			g_other_ui_targets.fetch_add(1, std::memory_order_relaxed);
@@ -1659,10 +1720,11 @@ namespace
 		// The frame in the swapchain image, by the evaluation during which the render thread wrote it. While the game
 		// draws its UI, the model already ran before it on the render thread. Without that record (another way of
 		// writing it), the last two evaluations stand in for it, which covers a render thread one frame ahead.
-		const uint64_t shown = g_bb_frame.exchange(0, std::memory_order_relaxed);
-		const uint64_t before_ui_eval = g_before_ui_eval.load(std::memory_order_relaxed);
+		const uint64_t shown = g_bb_frame.exchange(0, std::memory_order_acquire);
+		const uint64_t before_ui_eval = g_before_ui_eval.load(std::memory_order_acquire);
+		const uint64_t cur_eval = forge::ngx_hook::evaluation_serial();
 		const bool before_ui = present_stage && (shown != 0 ? frame_had_ui(shown)
-			: before_ui_eval != 0 && forge::ngx_hook::evaluation_serial() - before_ui_eval <= 2);
+			: before_ui_eval != 0 && cur_eval >= before_ui_eval && cur_eval - before_ui_eval <= 2);
 		const bool here = present_stage && !before_ui;
 		// A frame without UI: ReShade's own pass follows unless an add-on rendered the effects already. The model waits
 		// for that pass when the frames with UI had add-on effects ahead of the model, so the order stays the same.
@@ -1711,6 +1773,7 @@ namespace
 		if (!g_after_present)
 		{
 			g_effects_before_present = true;
+			note_render_thread_effects(list);
 			return;
 		}
 		if (list->get_device()->get_api() != reshade::api::device_api::d3d11) return;
@@ -1797,9 +1860,9 @@ namespace
 			const std::string key = line.substr(0, eq), value = eq == std::string::npos ? std::string() : line.substr(eq + 1);
 			const int v = atoi(value.c_str());
 			if (key == "seq") seq = value;
-			else if (key == "restore" && v != 0) { s = g_control.original; effects = g_control.effects ? 1 : 0; }
+			else if (key == "restore") { if (v != 0) { s = g_control.original; effects = g_control.effects ? 1 : 0; } }
 			else if (key == "dlss5") s.nr.enabled = v != 0;
-			else if (key == "reset_dlss5") { const bool on = s.nr.enabled; s.nr.reset_defaults(); s.nr.enabled = on; }
+			else if (key == "reset_dlss5") { if (v != 0) { const bool on = s.nr.enabled; s.nr.reset_defaults(); s.nr.enabled = on; } }
 			else if (key == "stage" && (value == "before" || value == "after" || value == "present"))
 				s.nr.position = value == "before" ? forge::nr::stage::before_upscaling : value == "present" ? forge::nr::stage::present : forge::nr::stage::after_upscaling;
 			else if (key == "temporal") s.nr.temporal = v != 0;
@@ -1849,6 +1912,9 @@ namespace
 		reshade::register_event<reshade::addon_event::draw_or_dispatch_indirect>(&on_draw_indirect);
 	}
 
+	// After ReShade's effects and overlay. ReShade (MSVC) returns structures through a hidden pointer and this
+	// GNU-ABI build expects them in RAX, so ReShade methods returning api:: structures are never called; the
+	// back buffer comes from the native swapchain.
 	void on_reshade_present(reshade::api::effect_runtime *runtime)
 	{
 		if (runtime->get_device()->get_api() != reshade::api::device_api::d3d11)
@@ -1876,9 +1942,10 @@ namespace
 		forge::desktop::present(bd.Width, bd.Height);
 	}
 
-	void on_destroy_device(reshade::api::device *)
+	void on_destroy_device(reshade::api::device *device)
 	{
-		forge::desktop::release();
+		if (device->get_api() == reshade::api::device_api::d3d11)
+			forge::desktop::release();
 	}
 
 	// ReShade raises these for the immediate context only; get_native is the context below ReShade's wrapper
@@ -1918,13 +1985,17 @@ namespace
 				for (const uint32_t ui : ui_shader_crcs)
 					if (crc == ui)
 					{
-						for (std::atomic<uint64_t> &slot : g_ui_shaders)
+						if (!is_ui_shader(pipeline.handle))
 						{
-							uint64_t empty = 0;
-							if (slot.compare_exchange_strong(empty, pipeline.handle))
-								break;
+							for (std::atomic<uint64_t> &slot : g_ui_shaders)
+							{
+								uint64_t empty = 0;
+								if (slot.compare_exchange_strong(empty, pipeline.handle))
+									break;
+							}
+							FORGE_LOG("UI pixel shader %u found", crc);
 						}
-						FORGE_LOG("UI pixel shader %u found", crc);
+						break;
 					}
 			}
 		}
@@ -1952,7 +2023,8 @@ namespace
 			return;
 		forge::ngx_hook::clear_native_context(reinterpret_cast<ID3D11DeviceContext *>(queue->get_native()));
 		reshade::api::command_list *mine = queue->get_immediate_command_list();
-		g_immediate.compare_exchange_strong(mine, nullptr);
+		if (!g_immediate.compare_exchange_strong(mine, nullptr))
+			return;
 		forge::motion::release();
 		AcquireSRWLockShared(&g_states_lock);
 		const size_t held = g_held_states.size();
@@ -2034,14 +2106,25 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 	reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
 	reshade::unregister_event<reshade::addon_event::init_swapchain>(&on_init_swapchain);
 	forge::desktop::release();
+	g_runtime = nullptr;
+	g_bound_motion = UINT64_MAX;
+	g_retire_motion = false;
+	g_nr_deferred = false;
+	g_imm_ui.store(false, std::memory_order_relaxed);
+	g_before_ui_armed.store(false, std::memory_order_relaxed);
+	g_bb_resource.store(0, std::memory_order_relaxed);
+	g_bb_frame.store(0, std::memory_order_relaxed);
+	g_before_ui_eval.store(0, std::memory_order_relaxed);
+	for (std::atomic<uint64_t> &e : g_ui_evals)
+		e.store(0, std::memory_order_relaxed);
 	reshade::unregister_addon(module, reshade_module);
 	g_registered = false;
 	FORGE_LOG("ReShade unloaded the add-on; NGX routing stays active");
 }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID)
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID reserved)
 {
-	if (reason == DLL_PROCESS_DETACH)
+	if (reason == DLL_PROCESS_DETACH && reserved == nullptr)
 		forge::log::close();
 	return TRUE;
 }

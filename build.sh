@@ -9,7 +9,7 @@ COMMON=(-target x86_64-windows-gnu -std=c++20 -O2 -fno-sanitize=all -fno-excepti
 	-Wall -Wno-unused-function -Wno-missing-braces -Wno-unknown-attributes -Wno-date-time
 	-Iinclude/shim -Iinclude/reshade -Iinclude/imgui -Iinclude/vulkan -Isrc
 	-DNOMINMAX -DUNICODE -D_UNICODE)
-CORE=(src/ngx_hook.cpp src/motion_vectors.cpp src/motion_diagnostics.cpp src/nr_bridge.cpp src/nr_dll.cpp src/desktop.cpp src/settings.cpp src/log.cpp)
+CORE=(src/ngx_hook.cpp src/motion_vectors.cpp src/motion_diagnostics.cpp src/nr_bridge.cpp src/nr_dll.cpp src/nr_sliders.cpp src/nr_sliders_data.S src/desktop.cpp src/settings.cpp src/log.cpp)
 
 # ReShade (MSVC) returns structures from member functions through a hidden pointer, this GNU-ABI build in RAX:
 # ReShade methods returning api:: structures must stay out of the add-on (they wrote to address 0 at runtime)
@@ -27,12 +27,18 @@ if [[ "${1:-}" == "--tests" ]]; then
 	build/nr-contract-test
 	# Windowless test programs: no console window opens under Wine; results go to their .log files
 	"$ZIG" c++ "${COMMON[@]}" -Wl,--subsystem,windows -o build/forge-harness.exe test/harness.cpp test/motion_capture.cpp "${CORE[@]}" -ld3d11 -ldxgi -ladvapi32 -luser32 -lversion
-	# CPU-only: no D3D11/DXGI import, no graphics device
 	# CPU-only: the snippet's weight table read from the file
 	"$ZIG" c++ "${COMMON[@]}" -Wl,--subsystem,windows -o build/forge-dllinfo.exe test/dllinfo.cpp src/nr_dll.cpp src/log.cpp -lversion
 	"$ZIG" c++ "${COMMON[@]}" -Wl,--subsystem,windows -o build/forge-interop.exe test/interop.cpp -ld3d11 -ldxgi
 	# DLSS NR through NGX's Vulkan API on DXVK's own device
 	"$ZIG" c++ "${COMMON[@]}" -Wl,--subsystem,windows -o build/forge-nrvk.exe test/nrvk.cpp "${CORE[@]}" -ld3d11 -ldxgi -ladvapi32 -luser32 -lversion
-	rm -f build/forge-harness.pdb build/forge-interop.pdb build/forge-dllinfo.pdb build/forge-nrvk.pdb
+	if [[ -f tests/run.py ]]; then
+		python3 -B tests/run.py --zig "$ZIG" --build-only
+		python3 -B tests/test_resolution_capture.py
+	fi
+	if [[ -f test/motion_capture_reader.py ]]; then
+		python3 -B test/motion_capture_reader.py
+	fi
+	rm -f build/*.pdb build/tests/*.pdb
 fi
 ls -la build

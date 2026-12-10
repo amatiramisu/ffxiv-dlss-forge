@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 // The weight sets in the installed nvngx_dlssnr.dll. The snippet's descriptor table maps each
@@ -13,6 +14,7 @@ namespace forge::nr
 		int preset = 0;           // DLSSNR.Hint.Render.Preset value
 		char name[96] = {};       // descriptor name, what the snippet logs as "preset=%d -> %s"
 		char resource[32] = {};   // RCDATA resource with the weights
+		uint64_t file_offset = 0; // byte offset of the RCDATA payload inside the DLL file
 		uint64_t bytes = 0;       // size of that resource
 	};
 
@@ -26,10 +28,13 @@ namespace forge::nr
 		network networks[8];
 	};
 
+	// Reads FileVersion ("major.minor.patch") from any PE file's version resource.
+	bool read_file_version(const wchar_t *path, char *out, size_t size);
+
 	// Reads one file: headers, the resource directory (the weights stay on disk) and .rdata for the table.
 	void parse_snippet(const wchar_t *path, dll_info &out);
 
 	// Parses the snippet once per path: the loaded module when NGX has it, otherwise nvngx_dlssnr.dll next
-	// to the game executable. Cheap after the first call.
-	const dll_info &snippet_info();
+	// to the game executable. Thread-safe snapshot copy.
+	dll_info snippet_info();
 }

@@ -1,5 +1,6 @@
 #include "motion_vectors.h"
 #include "log.h"
+#include <cmath>
 #include <cstring>
 #include <vector>
 
@@ -49,6 +50,7 @@ namespace
 		{
 		case DXGI_FORMAT_R16G16_TYPELESS: return DXGI_FORMAT_R16G16_FLOAT;
 		case DXGI_FORMAT_R32G32_TYPELESS: return DXGI_FORMAT_R32G32_FLOAT;
+		case DXGI_FORMAT_R16G16B16A16_TYPELESS: return DXGI_FORMAT_R16G16B16A16_FLOAT;
 		default: return f;
 		}
 	}
@@ -82,15 +84,13 @@ namespace
 void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, unsigned int x, unsigned int y, unsigned int w, unsigned int h,
 	float scale_x, float scale_y)
 {
-	if (ctx == nullptr || vectors == nullptr || w == 0 || h == 0)
+	if (ctx == nullptr || vectors == nullptr || w == 0 || h == 0 || !std::isfinite(scale_x) || !std::isfinite(scale_y))
 		return;
 	guard l;
-	g.ctx = ctx;
-	g.published = true;
 
 	D3D11_TEXTURE2D_DESC d = {};
 	ID3D11Texture2D *tex = nullptr;
-	if (FAILED(vectors->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))) || tex == nullptr)
+	if (FAILED(vectors->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))))
 		return;
 	tex->GetDesc(&d);
 	tex->Release();
@@ -121,6 +121,8 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 		FORGE_LOG("motion vectors: game texture %p (%ux%u format %d) bound as %s, rectangle %u,%u %ux%u, scale %.3f %.3f",
 			static_cast<void *>(vectors), d.Width, d.Height, static_cast<int>(d.Format), semantic_vectors, x, y, w, h, scale_x, scale_y);
 	}
+	g.ctx = ctx;
+	g.published = true;
 
 	const float values[8] = {
 		scale_x / static_cast<float>(w), scale_y / static_cast<float>(h), 1.0f, 0.0f,

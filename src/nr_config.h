@@ -36,12 +36,7 @@ namespace forge::nr
 		float skin = -1.0f;
 		bool auto_mask = true;
 
-		bool operator==(const tuning &o) const
-		{
-			return preset == o.preset && style == o.style && intensity == o.intensity && structure == o.structure &&
-				tone == o.tone && skin == o.skin && auto_mask == o.auto_mask;
-		}
-		bool operator!=(const tuning &o) const { return !(*this == o); }
+		bool operator==(const tuning &o) const = default;
 	};
 
 	// One group of the developer mask: the structure and tone values written into the control mask for the
@@ -72,7 +67,34 @@ namespace forge::nr
 		{
 			near_band.on = false;
 			far_band.on = false;
-			environment.on = true;
+		}
+	};
+
+	// Six learned decoder weight-steering dimensions (0 .. 2, 1 = vanilla NVIDIA weights),
+	// applied to whichever supported network (WEIGHTS_HT or WEIGHTS_CC_SMALL_FP8) is running.
+	constexpr unsigned int neural_slider_count = 6;
+	struct neural_sliders
+	{
+		float values[neural_slider_count] = { 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f };
+
+		bool is_default() const
+		{
+			for (float v : values)
+				if (!(std::fabs(v - 1.0f) <= 1e-5f))
+					return false;
+			return true;
+		}
+		void reset()
+		{
+			for (float &v : values)
+				v = 1.0f;
+		}
+		bool operator==(const neural_sliders &o) const
+		{
+			for (unsigned int i = 0; i < neural_slider_count; ++i)
+				if (!(std::fabs(values[i] - o.values[i]) <= 1e-5f))
+					return false;
+			return true;
 		}
 	};
 
@@ -85,6 +107,7 @@ namespace forge::nr
 		unsigned int passes = 1;
 		bool unlock_passes = false;
 		profile pass[max_passes];
+		neural_sliders sliders;
 
 		float work_scale = 1.0f;  // model resolution relative to the frame, 0.25 .. 2.0
 

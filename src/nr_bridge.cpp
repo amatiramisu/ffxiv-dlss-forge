@@ -1,5 +1,6 @@
 #include "nr_bridge.h"
 #include "nr_dll.h"
+#include "nr_sliders.h"
 #include "nr_contract.h"
 #include "nr_shader_params.h"
 #include "log.h"
@@ -92,14 +93,8 @@ namespace
 		p = nullptr;
 	}
 
-	// Destroy what the Vulkan backend made on DXVK's device
-	PFN_vkDestroyImageView s_destroy_view = nullptr;
-	PFN_vkDestroyImage s_destroy_image = nullptr;
-	PFN_vkFreeMemory s_free_memory = nullptr;
-	VkDevice s_view_device = VK_NULL_HANDLE;
-
 	// A texture shared by the D3D11 shaders and the model: a D3D12 resource opened from its NT handle, or a
-	// VkImage created here that DXVK wraps as a D3D11 texture.
+	// VkImage created here that DXVK wraps as a D3D11 texture (always kept in VK_IMAGE_LAYOUT_GENERAL).
 	struct shared_tex
 	{
 		ID3D11Texture2D *t11 = nullptr;
@@ -108,31 +103,10 @@ namespace
 		ID3D12Resource *t12 = nullptr;
 		VkImage image = VK_NULL_HANDLE;
 		VkDeviceMemory memory = VK_NULL_HANDLE;
-		VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
 		VkImageView view = VK_NULL_HANDLE;
 		ngxvk::resource res = {};
 		unsigned int w = 0, h = 0;
 		DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
-
-		void release()
-		{
-			if (view != VK_NULL_HANDLE && s_destroy_view != nullptr)
-				s_destroy_view(s_view_device, view, nullptr);
-			view = VK_NULL_HANDLE;
-			res = {};
-			safe_release(srv);
-			safe_release(uav);
-			safe_release(t12);
-			safe_release(t11);
-			// The caller drained DXVK's queue; DXVK leaves imported images to their owner
-			if (image != VK_NULL_HANDLE && s_destroy_image != nullptr)
-				s_destroy_image(s_view_device, image, nullptr);
-			if (memory != VK_NULL_HANDLE && s_free_memory != nullptr)
-				s_free_memory(s_view_device, memory, nullptr);
-			image = VK_NULL_HANDLE;
-			memory = VK_NULL_HANDLE;
-			w = h = 0;
-		}
 	};
 
 	// Typed view format for a typeless or sRGB colour resource (UAVs take no sRGB formats)
@@ -174,14 +148,12 @@ namespace
 	{
 		ID3D11Resource *res = nullptr;
 		ID3D11ShaderResourceView *srv = nullptr;
-		ID3D11UnorderedAccessView *uav = nullptr;
 		unsigned int w = 0, h = 0;
 		uint64_t used = 0;
 
 		void release()
 		{
 			safe_release(srv);
-			safe_release(uav);
 			safe_release(res);
 			w = h = 0;
 			used = 0;
@@ -270,7 +242,7 @@ namespace
 	};
 
 	// Frame log (config::frame_log): stats_rows x stats_cols floats per frame, read from a ring of staging textures.
-	// Rows: 0 model chain, 1 frame against the game frame, 2 motion vectors.
+	// Rows: 0 model chain, 1 frame against the game frame, 2 motion vectors, 3 near band.
 	constexpr unsigned int stats_ring = 8;
 	constexpr unsigned int stats_rows = 4;
 	constexpr unsigned int stats_cols = 8;
@@ -316,6 +288,7 @@ namespace
 		PFN_D3D12_EvaluateFeature evaluate = nullptr;
 		PFN_D3D12_ReleaseFeature release_feature = nullptr;
 		bool ngx_ready = false;
+		bool ready_published = false;
 		Parameter *caps = nullptr;
 		Parameter *params = nullptr;
 
@@ -329,7 +302,7 @@ namespace
 		std::array<float, 2> history_jitter = {};
 		uint64_t history_present = 0, probe_revision = 0;
 
-		// Model input at work size, ping-pong model answers, guides, control mask; all shared with the D3D12 device
+		// Model input at work size, ping-pong model answers, guides, control mask; shared with Vulkan or D3D12
 		shared_tex proxy, model[2], depth, motion, mask;
 		// D3D11 only: which developer-mask group each pixel of the mask belongs to, for the overlay
 		ID3D11Texture2D *groups = nullptr;
@@ -406,19 +379,25 @@ namespace
 			c.release();
 	}
 
-	// Parameters the snippet reads at every evaluate (measured: a value written only at evaluate matches a
-	// feature built with it). The preset picks the network and is fixed when the feature is built.
-	const char *const s_live[] = { "DLSSNR.Style", "DLSSNR.Intensity", "DLSSNR.LocalStructureStrength", "DLSSNR.LocalToneStrength",
-		"DLSSNR.SkinStructureStrength", "DLSSNR.UseAutoMask", "DLSSNR.ControlMask", "DLSSNR.MaskBlendMode" };
-
-	bool live(const char *name)
+	void release_shared_tex(shared_tex &t)
 	{
-		if (g.probe)
-			return true;
-		for (const char *n : s_live)
-			if (std::strcmp(n, name) == 0)
-				return true;
-		return false;
+		if (t.view != VK_NULL_HANDLE && g.v.destroy_view != nullptr)
+			g.v.destroy_view(g.v.dev, t.view, nullptr);
+		t.view = VK_NULL_HANDLE;
+		t.res = {};
+		safe_release(t.srv);
+		safe_release(t.uav);
+		safe_release(t.t12);
+		safe_release(t.t11);
+		// The caller drained DXVK's queue; DXVK leaves imported images to their owner
+		if (t.image != VK_NULL_HANDLE && g.v.destroy_image != nullptr)
+			g.v.destroy_image(g.v.dev, t.image, nullptr);
+		if (t.memory != VK_NULL_HANDLE && g.v.free_mem != nullptr)
+			g.v.free_mem(g.v.dev, t.memory, nullptr);
+		t.image = VK_NULL_HANDLE;
+		t.memory = VK_NULL_HANDLE;
+		t.w = t.h = 0;
+		t.fmt = DXGI_FORMAT_UNKNOWN;
 	}
 
 	void set_reason(const char *fmt, ...)
@@ -482,10 +461,27 @@ namespace
 
 	bool wait_value(uint64_t value, DWORD timeout_ms)
 	{
+		if (g.fence12 == nullptr)
+			return true;
 		if (g.fence12->GetCompletedValue() >= value)
 			return true;
-		g.fence12->SetEventOnCompletion(value, g.event);
-		return WaitForSingleObject(g.event, timeout_ms) == WAIT_OBJECT_0;
+		if (g.event == nullptr)
+			return false;
+		const ULONGLONG deadline = GetTickCount64() + timeout_ms;
+		while (g.fence12->GetCompletedValue() < value)
+		{
+			const ULONGLONG now = GetTickCount64();
+			if (now >= deadline)
+				return g.fence12->GetCompletedValue() >= value;
+			if (FAILED(g.fence12->SetEventOnCompletion(value, g.event)))
+				return false;
+			const DWORD wait_r = WaitForSingleObject(g.event, static_cast<DWORD>(deadline - now));
+			if (wait_r == WAIT_TIMEOUT)
+				return g.fence12->GetCompletedValue() >= value;
+			if (wait_r != WAIT_OBJECT_0)
+				return false;
+		}
+		return true;
 	}
 
 	void vk_read_timing(unsigned int s)
@@ -555,26 +551,11 @@ namespace
 
 	const VkImageSubresourceRange vk_color_range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
 
-	// Between DXVK's layout and GENERAL, where NGX samples and writes; also orders the access with DXVK's work
-	void vk_image_barrier(VkCommandBuffer cmd, const shared_tex &t, bool to_model)
-	{
-		if (t.image == VK_NULL_HANDLE)
-			return;
-		VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-		b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-		b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-		b.oldLayout = to_model ? t.layout : VK_IMAGE_LAYOUT_GENERAL;
-		b.newLayout = to_model ? VK_IMAGE_LAYOUT_GENERAL : t.layout;
-		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = t.image;
-		b.subresourceRange = vk_color_range;
-		g.v.barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-	}
-
+	// Memory barrier ordering access between DXVK's D3D11 passes and NGX's Vulkan passes (shared images stay in GENERAL)
 	void vk_memory_barrier(VkCommandBuffer cmd)
 	{
 		VkMemoryBarrier b = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-		b.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+		b.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		g.v.barrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &b, 0, nullptr, 0, nullptr);
 	}
@@ -597,7 +578,6 @@ namespace
 		switch (f)
 		{
 		case DXGI_FORMAT_R16G16B16A16_FLOAT: return VK_FORMAT_R16G16B16A16_SFLOAT;
-		case DXGI_FORMAT_R32G32B32A32_FLOAT: return VK_FORMAT_R32G32B32A32_SFLOAT;
 		case DXGI_FORMAT_R32_FLOAT: return VK_FORMAT_R32_SFLOAT;
 		case DXGI_FORMAT_R16G16_FLOAT: return VK_FORMAT_R16G16_SFLOAT;
 		case DXGI_FORMAT_R32G32_FLOAT: return VK_FORMAT_R32G32_SFLOAT;
@@ -666,9 +646,13 @@ namespace
 		g.v.barrier(g.v.cmd[s], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
 		g.v.end(g.v.cmd[s]);
 		g.slot = (s + 1) % ring;
-		if (!vk_submit(s) || !vk_slot_ready(s, 5000))
+		if (!vk_submit(s))
 			return false;
-		t.layout = VK_IMAGE_LAYOUT_GENERAL;
+		if (!vk_slot_ready(s, 5000))
+		{
+			vk_drain(); // ensure the transition cmd is done before caller destroys t.image
+			return false;
+		}
 
 		D3D11_TEXTURE2D_DESC1 d = {};
 		d.Width = w;
@@ -703,11 +687,8 @@ namespace
 	{
 		if (g.v.on)
 		{
-			bool ok = true;
-			for (unsigned int s = 0; s < ring; ++s)
-				ok = vk_slot_ready(s, 5000) && ok;
 			vk_drain();
-			return ok;
+			return true;
 		}
 		if (g.queue == nullptr || g.fence12 == nullptr)
 			return true;
@@ -748,12 +729,12 @@ namespace
 	void release_textures()
 	{
 		wait_idle();
-		g.proxy.release();
-		g.model[0].release();
-		g.model[1].release();
-		g.depth.release();
-		g.motion.release();
-		g.mask.release();
+		release_shared_tex(g.proxy);
+		release_shared_tex(g.model[0]);
+		release_shared_tex(g.model[1]);
+		release_shared_tex(g.depth);
+		release_shared_tex(g.motion);
+		release_shared_tex(g.mask);
 		safe_release(g.groups_srv);
 		safe_release(g.groups_uav);
 		safe_release(g.groups);
@@ -875,6 +856,16 @@ namespace
 		}
 		if (!ok)
 		{
+			const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(v.gdpa != nullptr && v.dev != VK_NULL_HANDLE ? v.gdpa(v.dev, "vkDestroyCommandPool") : nullptr);
+			const auto destroy_fence = reinterpret_cast<PFN_vkDestroyFence>(v.gdpa != nullptr && v.dev != VK_NULL_HANDLE ? v.gdpa(v.dev, "vkDestroyFence") : nullptr);
+			const auto destroy_queries = reinterpret_cast<PFN_vkDestroyQueryPool>(v.gdpa != nullptr && v.dev != VK_NULL_HANDLE ? v.gdpa(v.dev, "vkDestroyQueryPool") : nullptr);
+			if (v.queries != VK_NULL_HANDLE && destroy_queries != nullptr)
+				destroy_queries(v.dev, v.queries, nullptr);
+			for (VkFence fence : v.fence)
+				if (fence != VK_NULL_HANDLE && destroy_fence != nullptr)
+					destroy_fence(v.dev, fence, nullptr);
+			if (v.pool != VK_NULL_HANDLE && destroy_pool != nullptr)
+				destroy_pool(v.dev, v.pool, nullptr);
 			interop->Release();
 			v = vk_backend {};
 			FORGE_LOG("DLSS NR: DXVK's Vulkan device lacks an entry point or object the model needs; the D3D12 bridge runs the model");
@@ -883,13 +874,11 @@ namespace
 		VkPhysicalDeviceProperties pp = {};
 		props(v.pd, &pp);
 		v.ts_period = pp.limits.timestampPeriod;
-		s_destroy_view = v.destroy_view;
-		s_destroy_image = v.destroy_image;
-		s_free_memory = v.free_mem;
-		s_view_device = v.dev;
 		v.interop = interop;
 		v.on = true;
+		AcquireSRWLockExclusive(&g.lock);
 		std::strcpy(g.st.backend, "Vulkan (DXVK's device)");
+		ReleaseSRWLockExclusive(&g.lock);
 		FORGE_LOG("DLSS NR: Vulkan on DXVK's device (%s, queue family %u, driver heap rebind %s)", pp.deviceName, v.family,
 			v.bind_sets2 != nullptr ? "on" : "unavailable");
 		return true;
@@ -897,7 +886,6 @@ namespace
 
 	bool create_bridge(ID3D11Device *dev11, int device)
 	{
-		g.st.device = device;
 		if (device == 0 && create_vk(dev11))
 			return true;
 		HMODULE d3d12 = LoadLibraryW(L"d3d12.dll");
@@ -913,8 +901,9 @@ namespace
 			FreeLibrary(d3d12);
 			if (device == 1 && create_vk(dev11))
 			{
-				g.st.device = 0;
+				AcquireSRWLockExclusive(&g.lock);
 				g.st.d3d12_builtin = true;
+				ReleaseSRWLockExclusive(&g.lock);
 				FORGE_LOG("DLSS NR: D3D12 needs vkd3d-proton (DLL overrides d3d12,d3d12core=n); the model runs on Vulkan");
 				return true;
 			}
@@ -937,6 +926,7 @@ namespace
 		// A device of its own from the factory; it never becomes the adapter's shared D3D12 device. Without the
 		// factory, D3D12CreateDevice: ReShade then wraps the device, as it does for every D3D12 game.
 		HRESULT hr = E_NOINTERFACE;
+		const char *backend_name = "D3D12";
 		ID3D12DeviceFactory *factory = nullptr;
 		if (!g_skip_device_factory && get_interface != nullptr &&
 			SUCCEEDED(get_interface(clsid_d3d12_device_factory, __uuidof(ID3D12DeviceFactory), reinterpret_cast<void **>(&factory))) && factory != nullptr)
@@ -944,13 +934,13 @@ namespace
 			factory->SetFlags(D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON);
 			hr = factory->CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), reinterpret_cast<void **>(&g.dev12));
 			safe_release(factory);
-			std::strcpy(g.st.backend, "D3D12 (own device)");
+			backend_name = "D3D12 (own device)";
 		}
 		if ((FAILED(hr) || g.dev12 == nullptr) && create_device != nullptr)
 		{
 			safe_release(g.dev12);
 			hr = create_device(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), reinterpret_cast<void **>(&g.dev12));
-			std::strcpy(g.st.backend, "D3D12");
+			backend_name = "D3D12";
 		}
 		if (FAILED(hr) || g.dev12 == nullptr)
 		{
@@ -967,10 +957,26 @@ namespace
 		}
 		safe_release(adapter);
 
+		const auto cleanup_d3d12 = [&]() {
+			safe_release(g.query_readback);
+			safe_release(g.queries);
+			if (g.event != nullptr)
+			{
+				CloseHandle(g.event);
+				g.event = nullptr;
+			}
+			safe_release(g.list);
+			for (auto *&a : g.alloc)
+				safe_release(a);
+			safe_release(g.queue);
+			safe_release(g.dev12);
+		};
+
 		D3D12_COMMAND_QUEUE_DESC qd = {};
 		qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
 		if (FAILED(g.dev12->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), reinterpret_cast<void **>(&g.queue))))
 		{
+			cleanup_d3d12();
 			fail("D3D12 command queue creation failed");
 			return false;
 		}
@@ -978,35 +984,49 @@ namespace
 		{
 			if (FAILED(g.dev12->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), reinterpret_cast<void **>(&a))))
 			{
+				cleanup_d3d12();
 				fail("D3D12 command allocator creation failed");
 				return false;
 			}
 		}
 		if (FAILED(g.dev12->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g.alloc[0], nullptr, __uuidof(ID3D12GraphicsCommandList), reinterpret_cast<void **>(&g.list))))
 		{
+			cleanup_d3d12();
 			fail("D3D12 command list creation failed");
 			return false;
 		}
 		g.list->Close();
 		g.event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+		if (g.event == nullptr)
+		{
+			cleanup_d3d12();
+			fail("D3D12 fence event creation failed");
+			return false;
+		}
 
 		D3D12_QUERY_HEAP_DESC qh = {};
 		qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
 		qh.Count = 2 * ring;
-		g.dev12->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void **>(&g.queries));
-		D3D12_HEAP_PROPERTIES hp = {};
-		hp.Type = D3D12_HEAP_TYPE_READBACK;
-		D3D12_RESOURCE_DESC rd = {};
-		rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-		rd.Width = sizeof(uint64_t) * 2 * ring;
-		rd.Height = 1;
-		rd.DepthOrArraySize = 1;
-		rd.MipLevels = 1;
-		rd.SampleDesc.Count = 1;
-		rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-		g.dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void **>(&g.query_readback));
+		if (SUCCEEDED(g.dev12->CreateQueryHeap(&qh, __uuidof(ID3D12QueryHeap), reinterpret_cast<void **>(&g.queries))))
+		{
+			D3D12_HEAP_PROPERTIES hp = {};
+			hp.Type = D3D12_HEAP_TYPE_READBACK;
+			D3D12_RESOURCE_DESC rd = {};
+			rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			rd.Width = sizeof(uint64_t) * 2 * ring;
+			rd.Height = 1;
+			rd.DepthOrArraySize = 1;
+			rd.MipLevels = 1;
+			rd.SampleDesc.Count = 1;
+			rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+			if (FAILED(g.dev12->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, __uuidof(ID3D12Resource), reinterpret_cast<void **>(&g.query_readback))))
+				safe_release(g.queries);
+		}
 		g.queue->GetTimestampFrequency(&g.ts_freq);
-		FORGE_LOG("DLSS NR: bridge device ready (%s)", g.st.backend);
+		AcquireSRWLockExclusive(&g.lock);
+		std::strcpy(g.st.backend, backend_name);
+		ReleaseSRWLockExclusive(&g.lock);
+		FORGE_LOG("DLSS NR: bridge device ready (%s)", backend_name);
 		return true;
 	}
 
@@ -1092,7 +1112,6 @@ namespace
 	// The caps check and parameter block both APIs share once NGX is up
 	bool finish_ngx_init(const char *api)
 	{
-		g.ngx_ready = true;
 		if (!succeeded(g.get_caps(&g.caps)) || g.caps == nullptr)
 		{
 			fail("NGX %s capability parameters unavailable", api);
@@ -1111,6 +1130,7 @@ namespace
 			fail("NGX %s parameter allocation failed", api);
 			return false;
 		}
+		g.ngx_ready = true;
 		FORGE_LOG("DLSS NR: NGX %s ready, DLSSNR.Available=1", api);
 		return true;
 	}
@@ -1128,11 +1148,13 @@ namespace
 			fail("the NGX core exports no Vulkan entry points");
 			return false;
 		}
-		const Result r = g.v.init("a0f57b54-1daf-4934-90ae-c4035c19df04", 0, "1.0", g_dir, g.v.instance, g.v.pd, g.v.dev, g.v.gipa, g.v.gdpa,
-			sdk_version_api, ngx_info());
+		forge::nr::sliders::attach_vulkan(g.v.instance, g.v.dev, g.v.mem_props, g.v.gipa, g.v.gdpa);
+		const feature_common_info *info = ngx_info();
+		const Result r = g.v.init("a0f57b54-1daf-4934-90ae-c4035c19df04", 0, "1.0", g_dir, g.v.instance, g.v.pd, g.v.dev,
+			forge::nr::sliders::wrapped_gipa(), forge::nr::sliders::wrapped_gdpa(), sdk_version_api, info);
 		if (!succeeded(r))
 		{
-			fail("NGX Vulkan init failed (0x%08X). Set Model device to D3D12.", r);
+			fail("NGX Vulkan init failed (0x%08X). Set FORGE_NR_BACKEND=d3d12 to use D3D12.", r);
 			return false;
 		}
 		return finish_ngx_init("Vulkan");
@@ -1177,6 +1199,7 @@ namespace
 		{
 			if (FAILED(g.dev11->CreateComputeShader(k.code, k.size, nullptr, k.out)))
 			{
+				release_device_objects();
 				g.shader_failed = true;
 				fail("input shader creation failed");
 				return false;
@@ -1201,6 +1224,7 @@ namespace
 		safe_release(device);
 		if (!ok)
 		{
+			release_device_objects();
 			g.shader_failed = true;
 			fail("output shaders or D3D11.1 context state could not be created");
 		}
@@ -1212,7 +1236,7 @@ namespace
 		if (t.t11 != nullptr && t.w == w && t.h == h && t.fmt == fmt)
 			return true;
 		wait_idle();
-		t.release();
+		release_shared_tex(t);
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
 		td.Height = h;
@@ -1247,7 +1271,7 @@ namespace
 		}
 		if (FAILED(hr))
 		{
-			t.release();
+			release_shared_tex(t);
 			fail("shared %s texture %ux%u format %d: %s failed (0x%08lX)", what, w, h, static_cast<int>(fmt), step, static_cast<unsigned long>(hr));
 			return false;
 		}
@@ -1261,13 +1285,16 @@ namespace
 	bool ensure_keep(unsigned int w, unsigned int h, DXGI_FORMAT format)
 	{
 		format = typed_uav_format(format);
-		if (g.keep != nullptr && g.output_rtv != nullptr && g.keep_w == w && g.keep_h == h && g.keep_format == format)
+		if (g.keep != nullptr && g.keep_srv != nullptr && g.output_rtv != nullptr && g.output_srv != nullptr &&
+			g.keep_w == w && g.keep_h == h && g.keep_format == format)
 			return true;
 		safe_release(g.keep_srv);
 		safe_release(g.keep);
 		safe_release(g.output_rtv);
 		safe_release(g.output_srv);
 		safe_release(g.output);
+		g.keep_w = g.keep_h = 0;
+		g.keep_format = DXGI_FORMAT_UNKNOWN;
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
 		td.Height = h;
@@ -1285,6 +1312,11 @@ namespace
 			SUCCEEDED(g.dev11->CreateShaderResourceView(g.output, nullptr, &g.output_srv));
 		if (!ok)
 		{
+			safe_release(g.keep_srv);
+			safe_release(g.keep);
+			safe_release(g.output_rtv);
+			safe_release(g.output_srv);
+			safe_release(g.output);
 			fail("frame copies %ux%u format %d could not be created", w, h, static_cast<int>(format));
 			return false;
 		}
@@ -1384,7 +1416,7 @@ namespace
 		}
 	}
 
-	// Which developer-mask group each pixel of the mask belongs to (R8, 0 / 0.25 / 0.5 / 0.75), for the overlay
+	// Which developer-mask group each pixel of the mask belongs to (R8, 0 / 0.25 / 0.5), for the overlay
 	bool ensure_groups(unsigned int w, unsigned int h)
 	{
 		if (g.groups != nullptr && g.groups_w == w && g.groups_h == h)
@@ -1457,13 +1489,13 @@ namespace
 		g.probe_dirty = false;
 	}
 
-	bool ensure_view(view_set &set, ID3D11Resource *res, bool uav, const char *what)
+	bool ensure_view(view_set &set, ID3D11Resource *res, const char *what)
 	{
 		++set.tick;
 		view_cache *slot = &set.entry[0];
 		for (view_cache &e : set.entry)
 		{
-			if (e.res == res && e.srv != nullptr && (!uav || e.uav != nullptr))
+			if (e.res == res && e.srv != nullptr)
 			{
 				e.used = set.tick;
 				set.current = &e;
@@ -1495,14 +1527,7 @@ namespace
 		sd.Format = readable_format(d.Format);
 		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		sd.Texture2D.MipLevels = 1;
-		bool ok = SUCCEEDED(g.dev11->CreateShaderResourceView(tex, &sd, &v.srv));
-		if (ok && uav)
-		{
-			D3D11_UNORDERED_ACCESS_VIEW_DESC ud = {};
-			ud.Format = typed_uav_format(d.Format);
-			ud.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
-			ok = (d.BindFlags & D3D11_BIND_UNORDERED_ACCESS) != 0 && SUCCEEDED(g.dev11->CreateUnorderedAccessView(tex, &ud, &v.uav));
-		}
+		const bool ok = SUCCEEDED(g.dev11->CreateShaderResourceView(tex, &sd, &v.srv));
 		tex->Release();
 		if (!ok)
 		{
@@ -1532,7 +1557,7 @@ namespace
 			context->ClearState();
 			return true;
 		}
-		void restore(ID3D11DeviceContext *)
+		void restore()
 		{
 			if (context == nullptr) return;
 			context->ClearState();
@@ -1540,7 +1565,7 @@ namespace
 			safe_release(previous);
 			safe_release(context);
 		}
-		~cs_state() { restore(nullptr); }
+		~cs_state() { restore(); }
 	};
 
 	void dispatch(ID3D11DeviceContext *ctx, ID3D11ComputeShader *cs, std::initializer_list<ID3D11ShaderResourceView *> srvs, std::initializer_list<std::pair<UINT, ID3D11UnorderedAccessView *>> uavs, unsigned int w, unsigned int h)
@@ -1585,30 +1610,18 @@ namespace
 		set_ui(p, "DLSSNR.MaskBlendMode", blend > 3 ? 0u : blend);
 	}
 
-	// What the evaluate writes: live parameters from the current settings, latched ones as the feature was built
+	// Only the preset (network weight set) is fixed at feature creation; every other control is read per evaluate.
 	forge::nr::tuning evaluate_tuning(const forge::nr::tuning &built, const forge::nr::tuning &now)
 	{
-		forge::nr::tuning t = built;
-		if (live("DLSSNR.Style")) t.style = now.style;
-		if (live("DLSSNR.Intensity")) t.intensity = now.intensity;
-		if (live("DLSSNR.LocalStructureStrength")) t.structure = now.structure;
-		if (live("DLSSNR.LocalToneStrength")) t.tone = now.tone;
-		if (live("DLSSNR.SkinStructureStrength")) t.skin = now.skin;
-		if (live("DLSSNR.UseAutoMask")) t.auto_mask = now.auto_mask;
-		if (live("DLSSNR.Hint.Render.Preset")) t.preset = now.preset;
+		forge::nr::tuning t = now;
+		if (!g.probe)
+			t.preset = built.preset;
 		return t;
 	}
 
-	// True when building with `want` gives a different feature than `built`
 	bool needs_rebuild(const forge::nr::tuning &built, const forge::nr::tuning &want)
 	{
-		return evaluate_tuning(built, want) != want;
-	}
-
-	// The part of a pass that is fixed when its feature is built
-	forge::nr::tuning latched(const forge::nr::tuning &t)
-	{
-		return evaluate_tuning(t, forge::nr::tuning {});
+		return !g.probe && built.preset != want.preset;
 	}
 
 	// Submits `g.list` (recorded and closed) after the D3D11 work up to `after`, returns the value it signals
@@ -1688,6 +1701,7 @@ namespace
 		pass_feature &p = g.pass[i];
 		p.handle = h_new;
 		p.built = t;
+		p.evaluated = t;
 		p.pending = t;
 		p.pending_since = GetTickCount64();
 		p.reset = true;
@@ -1695,7 +1709,7 @@ namespace
 		if (p.network[0] == 0)
 		{
 			// The snippet names the network only at verbose NGX logging; the file's table gives the same name
-			const forge::nr::dll_info &d = forge::nr::snippet_info();
+			const forge::nr::dll_info d = forge::nr::snippet_info();
 			for (unsigned int k = 0; k < d.count; ++k)
 				if (d.table && d.networks[k].preset == static_cast<int>(t.preset))
 					snprintf(p.network, sizeof(p.network), "%s", d.networks[k].name);
@@ -1862,9 +1876,13 @@ bool forge::nr::run(const frame &in, const config &c)
 	if (!ensure_shaders())
 		return false;
 	frame_log_switch(c.frame_log);
-	AcquireSRWLockExclusive(&g.lock);
-	g.st.ready = true;
-	ReleaseSRWLockExclusive(&g.lock);
+	if (!g.ready_published)
+	{
+		g.ready_published = true;
+		AcquireSRWLockExclusive(&g.lock);
+		g.st.ready = true;
+		ReleaseSRWLockExclusive(&g.lock);
+	}
 	frame f = in;
 	ID3D11Texture2D *image = nullptr;
 	if (FAILED(f.image->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&image))))
@@ -1892,7 +1910,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		f.depth = nullptr;
 	const auto guide = [&](view_set &views, ID3D11Resource *&resource, unsigned int x, unsigned int y, unsigned int &w, unsigned int &h, const char *name) {
 		if (resource == nullptr) { w = h = 0; return true; }
-		if (!ensure_view(views, resource, false, name)) return false;
+		if (!ensure_view(views, resource, name)) return false;
 		if (x >= views->w || y >= views->h) return false;
 		w = (std::min)(w, views->w - x);
 		h = (std::min)(h, views->h - y);
@@ -1960,7 +1978,7 @@ bool forge::nr::run(const frame &in, const config &c)
 			continue;
 		}
 		const tuning t = want_tuning(i);
-		if (latched(t) != latched(p.pending))
+		if (!g.probe && t.preset != p.pending.preset)
 			p.pending_since = now;
 		p.pending = t;
 		const bool missing = p.handle == nullptr;
@@ -1975,7 +1993,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		if (created_this_frame && i > 0)
 		{
 			rebuilding = true;
-			break;
+			continue;
 		}
 		if (!create_pass(i, ww, wh, t))
 			return false;
@@ -2005,7 +2023,7 @@ bool forge::nr::run(const frame &in, const config &c)
 	if (!mask_on && g.mask.t11 != nullptr)
 	{
 		wait_idle();
-		g.mask.release();
+		release_shared_tex(g.mask);
 	}
 	if (mask_on && !g.mask_logged)
 	{
@@ -2074,21 +2092,21 @@ bool forge::nr::run(const frame &in, const config &c)
 	if (f.depth != nullptr || f.motion != nullptr)
 		dispatch(f.ctx, g.pack_guides_cs, { f.depth != nullptr ? g.depth_in->srv : nullptr, f.motion != nullptr ? g.motion_in->srv : nullptr },
 			{ { 0, f.depth != nullptr ? g.depth.uav : nullptr }, { 1, f.motion != nullptr ? g.motion.uav : nullptr } }, ww, wh);
-	// Frame log probe: image a at the origin with size (aw, ah), image b at (bx, by) with size (bw, bh)
+	// Frame log probe: image a (aw, ah) against image b (bw, bh), both starting at (0, 0)
 	const bool logging = g.frame_log && g.stats_cs != nullptr && ensure_stats();
 	// near_depth restricts the probe to the near band of the developer mask (the character in third person and gpose)
 	const auto probe = [&](unsigned int row, ID3D11ShaderResourceView *a, unsigned int aw, unsigned int ah,
-		ID3D11ShaderResourceView *b, unsigned int bx, unsigned int by, unsigned int bw, unsigned int bh, bool motion,
+		ID3D11ShaderResourceView *b, unsigned int bw, unsigned int bh, bool srgb_luma, bool motion,
 		ID3D11ShaderResourceView *near_depth = nullptr, bool near_band = false) {
 		struct { uint32_t a[4], b[4], mode[4]; float scale[4]; } params = {
-			{ 0, 0, aw, ah }, { bx, by, bw, bh }, { row, cb.modes[0] != 0 ? 1u : 0u, motion ? 1u : 0u, near_band ? 1u : 0u },
+			{ 0, 0, aw, ah }, { 0, 0, bw, bh }, { row, srgb_luma ? 1u : 0u, motion ? 1u : 0u, near_band ? 1u : 0u },
 			{ static_cast<float>(f.w), static_cast<float>(f.h), cb.mask_near[3], cb.mask_depth[1] } };
 		f.ctx->UpdateSubresource(g.stats_cb, 0, nullptr, &params, 0, 0);
 		f.ctx->CSSetConstantBuffers(1, 1, &g.stats_cb);
 		dispatch(f.ctx, g.stats_cs, { a, b, near_depth }, { { 0, g.stats_uav } }, 1, 1);
 	};
 	if (logging)
-		probe(row_motion, f.motion != nullptr ? g.motion.srv : nullptr, ww, wh, nullptr, 0, 0, 1, 1, true);
+		probe(row_motion, f.motion != nullptr ? g.motion.srv : nullptr, ww, wh, nullptr, 1, 1, false, true);
 	if (mask_on && probe_mask)
 	{
 		if (g.probe_dirty)
@@ -2110,13 +2128,30 @@ bool forge::nr::run(const frame &in, const config &c)
 	Result r = result_success;
 	unsigned int ran = 0;
 	uint64_t evaluated = 0;
+	const auto run_pass = [&](unsigned int i, void *input_res, void *depth_res, void *motion_res, void *output_res, void *mask_res, auto &&eval_fn) -> bool {
+		pass_feature &pf = g.pass[i];
+		const tuning active = evaluate_tuning(pf.built, want_tuning(i));
+		const bool pass_reset = chain_reset || pf.reset;
+		reset_bits |= pf.reset ? 16u : 0u;
+		write_pass_params(g.params, input_res, depth_res, motion_res, output_res, ww, wh, f, pass_reset, mv_x, mv_y);
+		write_mask_params(g.params, mask_res, mw, mh, blend);
+		write_tuning(g.params, active);
+		reset_bits |= output_changed(pf.evaluated, active) ? 32u : 0u;
+		r = eval_fn(pf.handle);
+		if (!succeeded(r))
+			return false;
+		chain_reset = chain_reset || (!estimate && (pf.reset || output_changed(pf.evaluated, active)));
+		pf.evaluated = active;
+		pf.reset = false;
+		ran = i + 1;
+		return true;
+	};
 	if (g.v.on)
 	{
 		// Vulkan: a command buffer on DXVK's queue, behind what the game context recorded so far
 		const unsigned int s = g.slot;
 		if (!vk_slot_ready(s, 5000))
 		{
-			saved.restore(f.ctx);
 			fail("DXVK's queue stopped responding");
 			return false;
 		}
@@ -2127,57 +2162,42 @@ bool forge::nr::run(const frame &in, const config &c)
 			g.v.reset_queries(cmd, g.v.queries, 2 * s, 2);
 			g.v.timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.v.queries, 2 * s);
 		}
-		for (const shared_tex *t : { &g.proxy, &g.depth, &g.motion, &g.mask, &g.model[0], &g.model[1] })
-			vk_image_barrier(cmd, *t, true);
+		vk_memory_barrier(cmd);
+		forge::nr::sliders::set_values(c.sliders);
 		for (unsigned int i = 0; i < passes; ++i)
 		{
-			pass_feature &pf = g.pass[i];
 			const unsigned int out = i & 1;
 			shared_tex &input = i == 0 || estimate ? g.proxy : g.model[out ^ 1];
 			if (i > 0)
 				vk_memory_barrier(cmd);
-			const tuning active = evaluate_tuning(pf.built, want_tuning(i));
-			const bool pass_reset = chain_reset || pf.reset;
-			reset_bits |= pf.reset ? 16u : 0u;
-			write_pass_params(g.params, &input.res, f.depth != nullptr ? &g.depth.res : nullptr, f.motion != nullptr ? &g.motion.res : nullptr,
-				&g.model[out].res, ww, wh, f, pass_reset, mv_x, mv_y);
-			write_mask_params(g.params, mask_on ? &g.mask.res : nullptr, mw, mh, blend);
-			write_tuning(g.params, active);
-			reset_bits |= output_changed(pf.evaluated, active) ? 32u : 0u;
-			r = g.v.evaluate(cmd, pf.handle, g.params, nullptr);
-			if (!succeeded(r))
+			if (!run_pass(i, &input.res, f.depth != nullptr ? &g.depth.res : nullptr, f.motion != nullptr ? &g.motion.res : nullptr,
+				&g.model[out].res, mask_on ? &g.mask.res : nullptr,
+				[&](const Handle *handle) { return g.v.evaluate(cmd, handle, g.params, nullptr); }))
 				break;
-			chain_reset = chain_reset || (!estimate && (pf.reset || output_changed(pf.evaluated, active)));
-			pf.evaluated = active;
-			pf.reset = false;
-			ran = i + 1;
 		}
 		if (g.v.queries != VK_NULL_HANDLE)
 			g.v.timestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g.v.queries, 2 * s + 1);
-		for (const shared_tex *t : { &g.proxy, &g.depth, &g.motion, &g.mask, &g.model[0], &g.model[1] })
-			vk_image_barrier(cmd, *t, false);
+		vk_memory_barrier(cmd);
 		g.v.end(cmd);
-		g.v.timed[s] = g.v.queries != VK_NULL_HANDLE;
 		g.slot = (s + 1) % ring;
 		if (!vk_submit(s))
 		{
-			saved.restore(f.ctx);
 			fail("the submission to DXVK's queue failed");
 			return false;
 		}
+		g.v.timed[s] = g.v.queries != VK_NULL_HANDLE;
 	}
 	else
 	{
 		// D3D12 bridge queue: waits for the game context's work through the shared fence
 		const unsigned int s = g.slot;
-		read_timing(s);
 		if (!wait_value(g.alloc_done[s], 5000))
 		{
-			saved.restore(f.ctx);
 			ctx4->Release();
 			fail("the D3D12 queue stopped responding");
 			return false;
 		}
+		read_timing(s);
 		g.alloc[s]->Reset();
 		g.list->Reset(g.alloc[s], nullptr);
 		constexpr D3D12_RESOURCE_STATES common = D3D12_RESOURCE_STATE_COMMON;
@@ -2189,11 +2209,11 @@ bool forge::nr::run(const frame &in, const config &c)
 		barrier(g.motion.t12, common, read);
 		if (mask_on)
 			barrier(g.mask.t12, common, read);
-		if (g.queries != nullptr)
+		const bool have_queries = g.queries != nullptr && g.query_readback != nullptr;
+		if (have_queries)
 			g.list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s);
 		for (unsigned int i = 0; i < passes; ++i)
 		{
-			pass_feature &pf = g.pass[i];
 			const unsigned int out = i & 1;
 			const bool chained = i > 0 && !estimate;
 			ID3D12Resource *input = chained ? g.model[out ^ 1].t12 : g.proxy.t12;
@@ -2204,23 +2224,12 @@ bool forge::nr::run(const frame &in, const config &c)
 			}
 			barrier(g.model[out].t12, model_state[out], write);
 			model_state[out] = write;
-			const tuning active = evaluate_tuning(pf.built, want_tuning(i));
-			const bool pass_reset = chain_reset || pf.reset;
-			reset_bits |= pf.reset ? 16u : 0u;
-			write_pass_params(g.params, input, f.depth != nullptr ? g.depth.t12 : nullptr, f.motion != nullptr ? g.motion.t12 : nullptr,
-				g.model[out].t12, ww, wh, f, pass_reset, mv_x, mv_y);
-			write_mask_params(g.params, mask_on ? static_cast<void *>(g.mask.t12) : nullptr, mw, mh, blend);
-			write_tuning(g.params, active);
-			reset_bits |= output_changed(pf.evaluated, active) ? 32u : 0u;
-			r = g.evaluate(g.list, pf.handle, g.params, nullptr);
-			if (!succeeded(r))
+			if (!run_pass(i, input, f.depth != nullptr ? g.depth.t12 : nullptr, f.motion != nullptr ? g.motion.t12 : nullptr,
+				g.model[out].t12, mask_on ? static_cast<void *>(g.mask.t12) : nullptr,
+				[&](const Handle *handle) { return g.evaluate(g.list, handle, g.params, nullptr); }))
 				break;
-			chain_reset = chain_reset || (!estimate && (pf.reset || output_changed(pf.evaluated, active)));
-			pf.evaluated = active;
-			pf.reset = false;
-			ran = i + 1;
 		}
-		if (g.queries != nullptr)
+		if (have_queries)
 		{
 			g.list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s + 1);
 			g.list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s, 2, g.query_readback, sizeof(uint64_t) * 2 * s);
@@ -2236,7 +2245,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		g.list->Close();
 		evaluated = submit(packed);
 		g.alloc_done[s] = evaluated;
-		g.query_done[s] = g.queries != nullptr ? evaluated : 0;
+		g.query_done[s] = have_queries ? evaluated : 0;
 		g.slot = (s + 1) % ring;
 	}
 	const unsigned int final_out = ran > 0 && !estimate ? (ran - 1) & 1 : 0;
@@ -2248,9 +2257,14 @@ bool forge::nr::run(const frame &in, const config &c)
 		ctx4->Release();
 	}
 	if (logging && ran > 0)
-		probe(row_chain, g.proxy.srv, ww, wh, g.model[final_out].srv, 0, 0, ww, wh, false);
+		probe(row_chain, g.proxy.srv, ww, wh, g.model[final_out].srv, ww, wh, true, false);
 	if (ran > 0)
 	{
+		if (cb.mask_env[3] != 0.0f && ran <= 1)
+		{
+			cb.mask_env[3] = 0.0f;
+			f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
+		}
 		ID3D11ShaderResourceView *views[] = { g.keep_srv, g.model[final_out].srv, g.proxy.srv,
 			show_groups ? g.groups_srv : nullptr, estimate && ran > 1 ? g.model[1].srv : nullptr };
 		const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(f.w), static_cast<float>(f.h), 0.0f, 1.0f };
@@ -2270,8 +2284,8 @@ bool forge::nr::run(const frame &in, const config &c)
 	}
 	if (logging && ran > 0)
 	{
-		probe(row_frame, g.keep_srv, f.w, f.h, g.output_srv, 0, 0, f.w, f.h, false);
-		probe(row_near, g.keep_srv, f.w, f.h, g.output_srv, 0, 0, f.w, f.h, false, f.depth != nullptr ? g.depth.srv : nullptr, true);
+		probe(row_frame, g.keep_srv, f.w, f.h, g.output_srv, f.w, f.h, cb.modes[0] != 0, false);
+		probe(row_near, g.keep_srv, f.w, f.h, g.output_srv, f.w, f.h, cb.modes[0] != 0, false, f.depth != nullptr ? g.depth.srv : nullptr, true);
 		if (g.stats_next - g.stats_done >= stats_ring)
 		{
 			// The GPU is too far behind. The log skips the oldest record.
@@ -2293,7 +2307,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		rec.passes = ran;
 		g.stats_next++;
 	}
-	saved.restore(f.ctx);
+	saved.restore();
 	if (g.frame_log && g.stats_read[0] != nullptr)
 		harvest(f.ctx);
 
@@ -2313,8 +2327,6 @@ bool forge::nr::run(const frame &in, const config &c)
 	g.st.temporal = f.motion != nullptr;
 	g.st.reset_bits = reset_bits;
 	g.st.mask = mask_on;
-	g.st.mask_w = mask_on ? mw : 0;
-	g.st.mask_h = mask_on ? mh : 0;
 	g.st.sync_ms = g.v.on ? g.v.sync_ms : -1.0;
 	if (ran > 0)
 		g.st.frames++;
@@ -2359,6 +2371,7 @@ void forge::nr::capture_present(const frame &f)
 		if (desc.SampleDesc.Count != 1) return false;
 		if (desc.Format == DXGI_FORMAT_D32_FLOAT) desc.Format = DXGI_FORMAT_R32_TYPELESS;
 		if (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT) desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
+		if (desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
 		if (desc.Format == DXGI_FORMAT_D16_UNORM) desc.Format = DXGI_FORMAT_R16_TYPELESS;
 		if (target != nullptr) target->GetDesc(&old);
 		if (target == nullptr || old.Width != desc.Width || old.Height != desc.Height || old.Format != desc.Format)
@@ -2384,6 +2397,7 @@ void forge::nr::capture_present(const frame &f)
 
 bool forge::nr::run_present(ID3D11DeviceContext *ctx, ID3D11Resource *image, const config &c, bool linear_hdr, uint64_t frame_serial)
 {
+	if (image == nullptr || ctx == nullptr) return false;
 	// The guides of the frame in `image`: by its DLSS evaluation when known, else the capture of this presentation interval
 	present_capture *pick = nullptr;
 	present_capture &latest = g_captures[g_capture_next ^ 1];
@@ -2398,7 +2412,6 @@ bool forge::nr::run_present(ID3D11DeviceContext *ctx, ID3D11Resource *image, con
 	frame f = pick != nullptr ? pick->metadata : frame {};
 	if (pick != nullptr)
 		pick->ready = false;
-	if (image == nullptr || ctx == nullptr) return false;
 	ID3D11Device *device = nullptr;
 	ctx->GetDevice(&device);
 	if (pick != nullptr && device != pick->device) f = frame {};
@@ -2480,11 +2493,6 @@ void forge::nr::set_skip_device_factory(bool skip)
 void forge::nr::set_probe(bool all_live)
 {
 	g.probe = all_live;
-}
-
-bool forge::nr::is_live_parameter(const char *name)
-{
-	return live(name);
 }
 
 ID3D11Texture2D *forge::nr::debug_texture(int which)

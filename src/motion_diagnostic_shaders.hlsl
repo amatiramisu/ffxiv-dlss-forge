@@ -24,6 +24,7 @@ RWTexture2D<float4> samples : register(u1);
 
 static const uint COLS = 28;
 static const uint TILE_W = 24, TILE_H = 12;
+static const uint SAMPLE_H = TILE_H * 3;
 static const float BIG = 3.402823e38;
 static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 groupshared float4 reduce_values[64 * COLS];
@@ -53,7 +54,7 @@ float2 Hypothesis(uint h, float2 raw)
 }
 float4 Error(float3 current, float2 prev_uv, Texture2D<float4> previous)
 {
-	if (any(prev_uv < 0.0) || any(prev_uv >= 1.0)) return float4(0, 0, 0, 1);
+	if (!all(prev_uv >= 0.0 && prev_uv < 1.0)) return float4(0, 0, 0, 1);
 	float3 old = previous.SampleLevel(linear_clamp, prev_uv, 0).rgb;
 	if (!Usable3(old)) return float4(0, 0, 0, 1);
 	float3 d = old - current;
@@ -71,6 +72,8 @@ void probe(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
 	a[6].yz = float2(BIG, -BIG);
 	a[26] = float4(BIG, -BIG, BIG, -BIG);
 	a[27].xy = float2(BIG, -BIG);
+	const float exp_val = exposure.Load(int3(0, 0, 0));
+	const bool exp_ok = render_size.z != 0.0 && Usable(exp_val);
 	for (uint index = t; index < TILE_W * TILE_H; index += 64)
 	{
 		uint2 p = tile * uint2(TILE_W, TILE_H) + uint2(index % TILE_W, index / TILE_W);
@@ -132,8 +135,7 @@ void probe(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
 			a[25] += float4(dot(abs(cf.rgb - co.rgb), 1.0.xxx) / 3.0, l1 - l0,
 				log2((max(l1, 0.0) + 1e-4) / (max(l0, 0.0) + 1e-4)), 1.0);
 		}
-		float e = exposure.Load(int3(0, 0, 0));
-		if (render_size.z != 0.0 && Usable(e)) a[5].zw += float2(e, 1.0);
+		if (exp_ok) a[5].zw += float2(exp_val, 1.0);
 		if (flags.w != 0 && Usable(z))
 		{
 			a[6].x += z;
@@ -152,10 +154,10 @@ void probe(uint3 thread : SV_GroupThreadID, uint3 group : SV_GroupID)
 		if (images.w != 0)
 		{
 			samples[p] = float4(mi, mo);
-			samples[p + uint2(0, 36)] = ci;
-			samples[p + uint2(0, 72)] = co;
-			samples[p + uint2(0, 108)] = cf;
-			samples[p + uint2(0, 144)] = float4(z, iu, (vi ? 1 : 0) + (vo ? 2 : 0) + (vf ? 4 : 0) + (vm ? 8 : 0) + (vmo ? 16 : 0));
+			samples[p + uint2(0, SAMPLE_H)] = ci;
+			samples[p + uint2(0, SAMPLE_H * 2)] = co;
+			samples[p + uint2(0, SAMPLE_H * 3)] = cf;
+			samples[p + uint2(0, SAMPLE_H * 4)] = float4(z, vi ? iu : float2(0.0, 0.0), (vi ? 1 : 0) + (vo ? 2 : 0) + (vf ? 4 : 0) + (vm ? 8 : 0) + (vmo ? 16 : 0));
 		}
 	}
 	[unroll] for (uint store = 0; store < COLS; ++store) reduce_values[store * 64 + t] = a[store];

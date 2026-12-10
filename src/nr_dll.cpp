@@ -21,7 +21,7 @@ namespace forge::nr
 			HANDLE file = INVALID_HANDLE_VALUE;
 			uint64_t base = 0;
 			std::vector<section> sections;
-			uint32_t rsrc_rva = 0, rsrc_size = 0;
+			uint32_t rsrc_rva = 0;
 
 			bool read(uint64_t offset, void *out, uint32_t size) const
 			{
@@ -36,8 +36,11 @@ namespace forge::nr
 			const section *containing(uint32_t rva) const
 			{
 				for (const section &s : sections)
-					if (rva >= s.va && rva < s.va + (s.vsize > s.rsize ? s.vsize : s.rsize))
+				{
+					const uint32_t span = s.vsize > s.rsize ? s.vsize : s.rsize;
+					if (rva >= s.va && rva - s.va < span)
 						return &s;
+				}
 				return nullptr;
 			}
 		};
@@ -53,7 +56,7 @@ namespace forge::nr
 				return false;
 			uint32_t pe;
 			std::memcpy(&pe, head + 0x3c, 4);
-			if (pe + 24 + 240 > sizeof(head) || std::memcmp(head + pe, "PE\0\0", 4) != 0)
+			if (pe > sizeof(head) - (24u + 240u) || std::memcmp(head + pe, "PE\0\0", 4) != 0)
 				return false;
 			uint16_t nsec, optsize, magic;
 			std::memcpy(&nsec, head + pe + 6, 2);
@@ -63,41 +66,46 @@ namespace forge::nr
 				return false;
 			std::memcpy(&im.base, head + pe + 24 + 24, 8);
 			std::memcpy(&im.rsrc_rva, head + pe + 24 + 112 + 2 * 8, 4);
-			std::memcpy(&im.rsrc_size, head + pe + 24 + 112 + 2 * 8 + 4, 4);
-			uint32_t off = pe + 24 + optsize;
-			if (off + nsec * 40u > sizeof(head))
+			const uint32_t off = pe + 24u + optsize;
+			if (off > sizeof(head) || static_cast<uint32_t>(nsec) * 40u > sizeof(head) - off)
 				return false;
-			for (uint16_t i = 0; i < nsec; ++i, off += 40)
+			uint32_t cur = off;
+			for (uint16_t i = 0; i < nsec; ++i, cur += 40)
 			{
 				section s = {};
-				std::memcpy(s.name, head + off, 8);
-				std::memcpy(&s.vsize, head + off + 8, 4);
-				std::memcpy(&s.va, head + off + 12, 4);
-				std::memcpy(&s.rsize, head + off + 16, 4);
-				std::memcpy(&s.raw, head + off + 20, 4);
+				std::memcpy(s.name, head + cur, 8);
+				std::memcpy(&s.vsize, head + cur + 8, 4);
+				std::memcpy(&s.va, head + cur + 12, 4);
+				std::memcpy(&s.rsize, head + cur + 16, 4);
+				std::memcpy(&s.raw, head + cur + 20, 4);
 				im.sections.push_back(s);
 			}
 			return true;
 		}
 
-		// RCDATA entries by name with their sizes; only the .rsrc directory is read
+		// RCDATA entries by name with their file offsets and sizes; only the .rsrc directory is read
 		struct rcdata
 		{
 			char name[32];
+			uint64_t file_offset;
 			uint64_t bytes;
 		};
 
 		void read_rcdata(const image &im, std::vector<rcdata> &out)
 		{
 			const section *s = im.containing(im.rsrc_rva);
-			if (s == nullptr)
+			if (s == nullptr || im.rsrc_rva < s->va)
 				return;
-			const uint32_t window = s->rsize < (1u << 20) ? s->rsize : (1u << 20);
+			const uint32_t rsrc_off = im.rsrc_rva - s->va;
+			if (rsrc_off >= s->rsize)
+				return;
+			const uint32_t avail = s->rsize - rsrc_off;
+			const uint32_t window = avail < (1u << 20) ? avail : (1u << 20);
 			std::vector<uint8_t> dir(window);
-			if (!im.read(s->raw + (im.rsrc_rva - s->va), dir.data(), window))
+			if (!im.read(static_cast<uint64_t>(s->raw) + rsrc_off, dir.data(), window))
 				return;
-			const auto u16 = [&](uint32_t at) -> uint32_t { uint16_t v = 0; if (at + 2 <= window) std::memcpy(&v, dir.data() + at, 2); return v; };
-			const auto u32 = [&](uint32_t at) -> uint32_t { uint32_t v = 0; if (at + 4 <= window) std::memcpy(&v, dir.data() + at, 4); return v; };
+			const auto u16 = [&](uint32_t at) -> uint32_t { uint16_t v = 0; if (at <= window && window - at >= 2) std::memcpy(&v, dir.data() + at, 2); return v; };
+			const auto u32 = [&](uint32_t at) -> uint32_t { uint32_t v = 0; if (at <= window && window - at >= 4) std::memcpy(&v, dir.data() + at, 4); return v; };
 			const auto entries = [&](uint32_t table) { return u16(table + 12) + u16(table + 14); };
 			// level 1: types
 			for (uint32_t i = 0, n = entries(0); i < n && i < 64; ++i)
@@ -125,7 +133,13 @@ namespace forge::nr
 					const uint32_t data = u32(lang + 16 + 4);
 					if (data & 0x80000000u)
 						continue;
-					r.bytes = u32(data + 4);
+					const uint32_t data_rva = u32(data);
+					const uint32_t data_sz = u32(data + 4);
+					const section *ds = im.containing(data_rva);
+					if (ds == nullptr || data_rva < ds->va || data_rva - ds->va > ds->rsize || data_sz > ds->rsize - (data_rva - ds->va))
+						continue;
+					r.file_offset = static_cast<uint64_t>(ds->raw) + (data_rva - ds->va);
+					r.bytes = data_sz;
 					out.push_back(r);
 				}
 			}
@@ -187,111 +201,139 @@ namespace forge::nr
 			return false;
 		}
 
-		void read_version(const wchar_t *path, char *out, size_t size)
-		{
-			out[0] = 0;
-			DWORD handle = 0;
-			const DWORD n = GetFileVersionInfoSizeW(path, &handle);
-			if (n == 0)
-				return;
-			std::vector<uint8_t> buf(n);
-			if (!GetFileVersionInfoW(path, 0, n, buf.data()))
-				return;
-			VS_FIXEDFILEINFO *info = nullptr;
-			UINT len = 0;
-			if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void **>(&info), &len) || info == nullptr || len < sizeof(*info))
-				return;
-			snprintf(out, size, "%u.%u.%u", static_cast<unsigned>(HIWORD(info->dwFileVersionMS)), static_cast<unsigned>(LOWORD(info->dwFileVersionMS)),
-				static_cast<unsigned>(HIWORD(info->dwFileVersionLS)));
-		}
-
+		SRWLOCK g_info_lock = SRWLOCK_INIT;
 		dll_info g_info;
 		bool g_parsed = false;
 		wchar_t g_parsed_path[260] = {};
+	}
+
+	bool read_file_version(const wchar_t *path, char *out, size_t size)
+	{
+		if (out == nullptr || size == 0)
+			return false;
+		out[0] = 0;
+		DWORD handle = 0;
+		const DWORD n = GetFileVersionInfoSizeW(path, &handle);
+		if (n == 0)
+			return false;
+		std::vector<uint8_t> buf(n);
+		if (!GetFileVersionInfoW(path, 0, n, buf.data()))
+			return false;
+		VS_FIXEDFILEINFO *info = nullptr;
+		UINT len = 0;
+		if (!VerQueryValueW(buf.data(), L"\\", reinterpret_cast<void **>(&info), &len) || info == nullptr || len < sizeof(*info))
+			return false;
+		snprintf(out, size, "%u.%u.%u", static_cast<unsigned>(HIWORD(info->dwFileVersionMS)), static_cast<unsigned>(LOWORD(info->dwFileVersionMS)),
+			static_cast<unsigned>(HIWORD(info->dwFileVersionLS)));
+		return true;
 	}
 
 	void parse_snippet(const wchar_t *path, dll_info &d)
 	{
 		d = dll_info {};
 		wcsncpy(d.path, path, 259);
+		image im;
+		if (!open_image(im, d.path))
 		{
-			image im;
-			if (!open_image(im, d.path))
-			{
-				if (im.file != INVALID_HANDLE_VALUE)
-					CloseHandle(im.file);
-				return;
-			}
-			d.found = true;
-			read_version(d.path, d.version, sizeof(d.version));
-			std::vector<rcdata> resources;
-			read_rcdata(im, resources);
-			rdata rd = { &im, nullptr, {} };
-			for (const section &s : im.sections)
-				if (std::strcmp(s.name, ".rdata") == 0)
-					rd.s = &s;
-			if (rd.s != nullptr)
-			{
-				rd.bytes.resize(rd.s->rsize);
-				if (!im.read(rd.s->raw, rd.bytes.data(), rd.s->rsize))
-					rd.bytes.clear();
-			}
-			for (const rcdata &r : resources)
-			{
-				if (std::strncmp(r.name, "WEIGHTS_", 8) != 0 || d.count >= 8)
-					continue;
-				network n;
-				if (!rd.bytes.empty() && find_entry(rd, r.name, n))
-				{
-					d.table = true;
-				}
-				else
-				{
-					n.preset = -1;
-					snprintf(n.resource, sizeof(n.resource), "%s", r.name);
-				}
-				n.bytes = r.bytes;
-				d.networks[d.count++] = n;
-			}
-			// by preset; entries without one (table not found) keep the resource order
-			for (unsigned int i = 1; i < d.count; ++i)
-				for (unsigned int j = i; j > 0 && d.networks[j - 1].preset > d.networks[j].preset; --j)
-				{
-					const network t = d.networks[j];
-					d.networks[j] = d.networks[j - 1];
-					d.networks[j - 1] = t;
-				}
-			CloseHandle(im.file);
+			if (im.file != INVALID_HANDLE_VALUE)
+				CloseHandle(im.file);
+			return;
 		}
+		d.found = true;
+		read_file_version(d.path, d.version, sizeof(d.version));
+		std::vector<rcdata> resources;
+		read_rcdata(im, resources);
+		rdata rd = { &im, nullptr, {} };
+		for (const section &s : im.sections)
+			if (std::strcmp(s.name, ".rdata") == 0)
+				rd.s = &s;
+		if (rd.s != nullptr)
+		{
+			rd.bytes.resize(rd.s->rsize);
+			if (!im.read(rd.s->raw, rd.bytes.data(), rd.s->rsize))
+				rd.bytes.clear();
+		}
+		for (const rcdata &r : resources)
+		{
+			if (std::strncmp(r.name, "WEIGHTS_", 8) != 0 || d.count >= 8)
+				continue;
+			network n;
+			if (!rd.bytes.empty() && find_entry(rd, r.name, n))
+			{
+				d.table = true;
+			}
+			else
+			{
+				n.preset = -1;
+				snprintf(n.resource, sizeof(n.resource), "%s", r.name);
+			}
+			n.file_offset = r.file_offset;
+			n.bytes = r.bytes;
+			d.networks[d.count++] = n;
+		}
+		// by preset; entries without one (table not found) keep the resource order
+		for (unsigned int i = 1; i < d.count; ++i)
+			for (unsigned int j = i; j > 0 && d.networks[j - 1].preset > d.networks[j].preset; --j)
+			{
+				const network t = d.networks[j];
+				d.networks[j] = d.networks[j - 1];
+				d.networks[j - 1] = t;
+			}
+		CloseHandle(im.file);
 	}
 
-	const dll_info &snippet_info()
+	dll_info snippet_info()
 	{
 		wchar_t path[260] = {};
 		HMODULE loaded = GetModuleHandleW(L"nvngx_dlssnr.dll");
 		if (loaded == nullptr || GetModuleFileNameW(loaded, path, 260) == 0)
 		{
-			GetModuleFileNameW(nullptr, path, 260);
-			if (wchar_t *slash = wcsrchr(path, L'\\'))
-				wcscpy(slash + 1, L"nvngx_dlssnr.dll");
+			const DWORD got = GetModuleFileNameW(nullptr, path, 260);
+			wchar_t *slash = got > 0 && got < 260 ? wcsrchr(path, L'\\') : nullptr;
+			static constexpr wchar_t dll_name[] = L"nvngx_dlssnr.dll";
+			if (slash != nullptr && static_cast<size_t>((slash + 1) - path) + (sizeof(dll_name) / sizeof(wchar_t)) <= 260)
+				wcscpy(slash + 1, dll_name);
+			else
+				path[0] = 0;
 		}
+		AcquireSRWLockShared(&g_info_lock);
 		if (g_parsed && wcscmp(path, g_parsed_path) == 0)
-			return g_info;
+		{
+			const dll_info copy = g_info;
+			ReleaseSRWLockShared(&g_info_lock);
+			return copy;
+		}
+		ReleaseSRWLockShared(&g_info_lock);
+
+		dll_info parsed;
+		if (path[0] != 0)
+			parse_snippet(path, parsed);
+
+		AcquireSRWLockExclusive(&g_info_lock);
+		if (g_parsed && wcscmp(path, g_parsed_path) == 0)
+		{
+			const dll_info copy = g_info;
+			ReleaseSRWLockExclusive(&g_info_lock);
+			return copy;
+		}
 		g_parsed = true;
-		wcscpy(g_parsed_path, path);
-		parse_snippet(path, g_info);
-		if (!g_info.found)
+		wcsncpy(g_parsed_path, path, 259);
+		g_parsed_path[259] = 0;
+		g_info = parsed;
+		ReleaseSRWLockExclusive(&g_info_lock);
+
+		if (!parsed.found)
 		{
 			FORGE_LOG("DLSS NR: no readable nvngx_dlssnr.dll at %ls", path);
-			return g_info;
+			return parsed;
 		}
-		FORGE_LOG("DLSS NR snippet %s at %ls: %u weight set%s%s", g_info.version[0] ? g_info.version : "(no version)", path, g_info.count,
-			g_info.count == 1 ? "" : "s", g_info.table ? "" : " (descriptor table not located; presets unknown)");
-		for (unsigned int i = 0; i < g_info.count; ++i)
+		FORGE_LOG("DLSS NR snippet %s at %ls: %u weight set%s%s", parsed.version[0] ? parsed.version : "(no version)", path, parsed.count,
+			parsed.count == 1 ? "" : "s", parsed.table ? "" : " (descriptor table not located; presets unknown)");
+		for (unsigned int i = 0; i < parsed.count; ++i)
 		{
-			const network &n = g_info.networks[i];
+			const network &n = parsed.networks[i];
 			FORGE_LOG("  preset %d: %s (%s, %.1f MB)", n.preset, n.name[0] ? n.name : "?", n.resource, static_cast<double>(n.bytes) / 1e6);
 		}
-		return g_info;
+		return parsed;
 	}
 }

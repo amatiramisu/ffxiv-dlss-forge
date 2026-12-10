@@ -35,9 +35,7 @@ namespace ngx
 		flag_mv_low_res = 1 << 1,
 		flag_mv_jittered = 1 << 2,
 		flag_depth_inverted = 1 << 3,
-		flag_do_sharpening = 1 << 5,
 		flag_auto_exposure = 1 << 6,
-		flag_alpha_upscaling = 1 << 7,
 	};
 
 	// MSVC vtable slots of NVSDK_NGX_Parameter (overload groups reversed).
@@ -80,12 +78,12 @@ namespace ngx
 	inline Result get_d3d11(const Parameter *p, const char *name, ID3D11Resource **v) { return vfn<Result (*)(const Parameter *, const char *, ID3D11Resource **)>(p, slot::get_d3d11)(p, name, v); }
 	inline Result get_ptr(const Parameter *p, const char *name, void **v) { return vfn<Result (*)(const Parameter *, const char *, void **)>(p, slot::get_void_ptr)(p, name, v); }
 
-	// Exported C entry points of _nvngx.dll (signatures as the static NGX library calls them).
-	using PFN_Init = Result (*)(unsigned long long app_id, const wchar_t *data_path, ID3D11Device *device, const void *feature_info, int sdk_version);
+	// Exported C entry points of _nvngx.dll (signatures matching the actual DLL exports).
+	using PFN_Init = Result (*)(unsigned long long app_id, const wchar_t *data_path, ID3D11Device *device, int sdk_version);
 	using PFN_Init_ProjectID = Result (*)(const char *project_id, int engine_type, const char *engine_version, const wchar_t *data_path, ID3D11Device *device, int sdk_version, const void *feature_info);
 	using PFN_Init_Ext = Result (*)(unsigned long long app_id, const wchar_t *data_path, ID3D11Device *device, int sdk_version, const void *feature_info);
 	using PFN_Shutdown = Result (*)();
-	using PFN_Shutdown1 = Result (*)(ID3D11Device *device);
+	using PFN_Shutdown1 = Result (*)(ID3D11Device *device, unsigned int *out_devices_left);
 	using PFN_GetParams = Result (*)(Parameter **out); // GetParameters / AllocateParameters / GetCapabilityParameters
 	using PFN_DestroyParams = Result (*)(Parameter *p);
 	using PFN_CreateFeature = Result (*)(ID3D11DeviceContext *ctx, int feature, Parameter *p, Handle **out);
@@ -111,7 +109,6 @@ namespace ngx
 		constexpr const char *dyn_max_h = "DLSS.Get.Dynamic.Max.Render.Height";
 		constexpr const char *dyn_min_w = "DLSS.Get.Dynamic.Min.Render.Width";
 		constexpr const char *dyn_min_h = "DLSS.Get.Dynamic.Min.Render.Height";
-		constexpr const char *sharpness = "Sharpness";
 		constexpr const char *color = "Color";
 		constexpr const char *output = "Output";
 		constexpr const char *depth = "Depth";

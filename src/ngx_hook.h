@@ -45,7 +45,6 @@ namespace forge::ngx_hook
 		uint64_t evaluations = 0;
 		uint64_t resets = 0;
 		ngx::Result last_result = ngx::result_success;
-		ngx::Result last_create_result = ngx::result_success;
 		unsigned int render_w = 0, render_h = 0;
 		float jitter_x = 0.0f, jitter_y = 0.0f;
 		uint64_t render_size_changes = 0;
@@ -59,21 +58,12 @@ namespace forge::ngx_hook
 
 	stats get_stats();
 
-	// The resources the game handed its last DLSS evaluate (raw pointers for identity checks only, never dereferenced)
-	struct inputs
-	{
-		void *color = nullptr, *depth = nullptr, *motion = nullptr, *output = nullptr;
-		uint64_t evaluation = 0; // ordinal of that evaluate
-		unsigned long thread = 0;
-	};
-	inputs last_inputs();
-
 	// The game's immediate context below ReShade's wrapper. NGX objects created through the wrapper get ReShade
 	// destruction callbacks, which can reach another add-on after its destroy_device (D3D11 shares equal samplers
 	// and state objects); on the native context they get none.
 	void set_native_context(ID3D11DeviceContext *ctx);
 	void clear_native_context(ID3D11DeviceContext *ctx);
-	// The native immediate context for ReShade's wrapper of it; other contexts are returned unchanged
+	// Returns the native immediate context for ReShade's wrapped immediate context (or ctx unchanged when deferred / unset).
 	ID3D11DeviceContext *native_context(ID3D11DeviceContext *ctx);
 	// Order of ReShade's effects and the DLSS evaluate. effects_on_queue marks effects an add-on rendered on the game's
 	// immediate context on its render thread; end_effects_frame closes the frame at present. effects_in_dlss_input is
@@ -103,8 +93,7 @@ namespace forge::ngx_hook
 	void capture_after_effects(ID3D11DeviceContext *ctx, ID3D11Resource *image);
 	void stop_motion_capture();
 
-	// The NGX core the game resolved its entry points from, and its exports through the real GetProcAddress
-	HMODULE core_module();
+	// Resolves an export from the NGX core module through the real GetProcAddress
 	FARPROC core_proc(const char *name);
 
 	// Writes NGXCore's ShowDlssIndicator registry value (1024 on, 0 off). The snippets read it when NGX

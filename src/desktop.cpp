@@ -15,9 +15,10 @@ namespace
 	SRWLOCK g_lock = SRWLOCK_INIT;
 	status g_status;
 	std::atomic<HWND> g_window { nullptr };
-	std::atomic<int> g_resetup { 0 };        // 1 requested, 2 same-size WM_SIZE sent, 3 shorter size sent
+	std::atomic<int> g_resetup { 0 };        // 1 requested, 2 same-size WM_SIZE sent, 3 shorter size sent, 4 original size restored
 	ULONGLONG g_resetup_at = 0;
 	uint64_t g_resetup_calls = 0;            // size queries seen when the request went out
+	std::atomic<bool> g_reset_state { false };
 
 	struct guard
 	{
@@ -46,18 +47,20 @@ namespace
 	{
 		DEVMODEW dm = {};
 		dm.dmSize = sizeof(dm);
-		if (!EnumDisplaySettingsExW(device, index, &dm, 0))
+		if (!EnumDisplaySettingsExW(device, index, &dm, 0) || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0)
 			return false;
 		m.w = dm.dmPelsWidth;
 		m.h = dm.dmPelsHeight;
 		m.hz = dm.dmDisplayFrequency;
-		return m.w != 0 && m.h != 0;
+		return true;
 	}
 
-	// The display's registry mode, the running mode, and every listed size from the registry mode up
+	// The display's registry mode, running mode, physical mode (when available), and every listed size from native up
 	void enumerate(const wchar_t *device, status &st, bool physical = false)
 	{
 		st.count = 0;
+		st.original = {};
+		st.current = {};
 		read_mode(device, ENUM_REGISTRY_SETTINGS, st.original);
 		read_mode(device, ENUM_CURRENT_SETTINGS, st.current);
 		if (st.original.w == 0)
@@ -220,17 +223,31 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 		{
 			g_resetup.store(0);
 		}
-		else if (step == 2 && now - g_resetup_at > 1500 && ch > 16)
+		else if (step == 2 && now - g_resetup_at > 1500)
 		{
-			g_resetup_at = now;
-			g_resetup.store(3);
-			PostMessageW(h, WM_SIZE, wp, MAKELPARAM(cw, ch - 8));
+			if (cw != 0 && ch > 16)
+			{
+				g_resetup_at = now;
+				g_resetup.store(3);
+				PostMessageW(h, WM_SIZE, wp, MAKELPARAM(cw, ch - 8));
+			}
+			else
+			{
+				g_resetup.store(0);
+			}
 		}
 		else if (step == 3 && (buffer_h == ch - 8 || now - g_resetup_at > 1500))
 		{
-			g_resetup.store(4);
-			g_resetup_at = now;
-			PostMessageW(h, WM_SIZE, wp, MAKELPARAM(cw, ch));
+			if (cw != 0 && ch != 0)
+			{
+				g_resetup.store(4);
+				g_resetup_at = now;
+				PostMessageW(h, WM_SIZE, wp, MAKELPARAM(cw, ch));
+			}
+			else
+			{
+				g_resetup.store(0);
+			}
 		}
 		else if (step == 4 && (buffer_h == ch || now - g_resetup_at > 1500))
 		{
@@ -257,6 +274,15 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 	static unsigned int seen_method = WINE_DSR_AUTO;
 	static mode last_wanted;
 	static status st;
+	if (g_reset_state.exchange(false))
+	{
+		last_check = watch_until = last_switch = last_nudge = 0;
+		switch_attempts = nudges = seen_w = seen_h = seen_buffer_w = seen_buffer_h = 0;
+		first = true;
+		seen_method = WINE_DSR_AUTO;
+		last_wanted = {};
+		st = {};
+	}
 	if (now - last_check < 250)
 		return;
 	last_check = now;
@@ -279,12 +305,17 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 		return;
 	}
 	mode physical;
-	const bool live_control = get().dsr_control;
+	bool live_control = false, was_switched = false;
+	{
+		guard g;
+		live_control = g_status.dsr_control;
+		was_switched = g_status.switched;
+	}
 	const bool physical_changed = live_control && read_mode(mi.szDevice, WINE_DSR_PHYSICAL_MODE, physical) &&
 		(!st.physical || physical.w != st.native.w || physical.h != st.native.h || physical.hz != st.native.hz);
 	if (wcscmp(st.device, mi.szDevice) != 0 || physical_changed)
 	{
-		if (st.device[0] && wcscmp(st.device, mi.szDevice) != 0 && get().switched)
+		if (st.device[0] && wcscmp(st.device, mi.szDevice) != 0 && was_switched)
 			switch_to(st.device, &st.original, true);
 		wcscpy(st.device, mi.szDevice);
 		enumerate(st.device, st, live_control);
@@ -306,18 +337,30 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 	// Off uses the physical mode. Automatic 0 x 0 preserves the registry default.
 	mode wanted = s.dsr_method == WINE_DSR_OFF ? st.native : st.original;
 	bool registry = wanted.w == st.original.w && wanted.h == st.original.h;
-	if (s.dsr_method != WINE_DSR_OFF && s.desktop_w != 0 && s.desktop_h != 0 &&
-		(s.desktop_w != st.original.w || s.desktop_h != st.original.h))
+	bool selection_error = false;
+	if (s.dsr_method != WINE_DSR_OFF && s.desktop_w != 0 && s.desktop_h != 0)
 	{
-		const mode *m = listed(st, s.desktop_w, s.desktop_h);
-		if (m == nullptr)
+		if (s.desktop_w == st.original.w && s.desktop_h == st.original.h)
 		{
-			set_reason("%ux%u is absent from %ls's mode list", s.desktop_w, s.desktop_h, st.device);
+			if (s.dsr_method == WINE_DSR_NEURAL && !neural_mode(st.original, st.native))
+			{
+				set_reason("The selected resolution has no DL-DSR model on this display");
+				selection_error = true;
+			}
 		}
 		else
 		{
-			if (s.dsr_method == WINE_DSR_NEURAL && !neural_mode(*m, st.native))
+			const mode *m = listed(st, s.desktop_w, s.desktop_h);
+			if (m == nullptr)
+			{
+				set_reason("%ux%u is absent from %ls's mode list", s.desktop_w, s.desktop_h, st.device);
+				selection_error = true;
+			}
+			else if (s.dsr_method == WINE_DSR_NEURAL && !neural_mode(*m, st.native))
+			{
 				set_reason("The selected resolution has no DL-DSR model on this display");
+				selection_error = true;
+			}
 			else
 			{
 				wanted = *m;
@@ -333,6 +376,8 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 	}
 
 	bool in_place = st.current.w == wanted.w && st.current.h == wanted.h;
+	if (in_place && !selection_error)
+		set_reason("");
 	if (!in_place && switch_attempts < 3 && now - last_switch > 3000)
 	{
 		last_switch = now;
@@ -342,9 +387,9 @@ void forge::desktop::present(unsigned int buffer_w, unsigned int buffer_h)
 		{
 			read_mode(st.device, ENUM_CURRENT_SETTINGS, st.current);
 			in_place = st.current.w == wanted.w && st.current.h == wanted.h;
-			if (in_place)
+			if (in_place && !selection_error)
 				set_reason("");
-			else
+			else if (!in_place)
 				set_reason("the desktop reports %ux%u after the switch to %ux%u", st.current.w, st.current.h, wanted.w, wanted.h);
 		}
 		GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mi);
@@ -403,6 +448,8 @@ void forge::desktop::resetup()
 
 void forge::desktop::release()
 {
+	g_resetup.store(0);
+	g_reset_state.store(true);
 	wchar_t device[32] = {};
 	bool switched = false;
 	{

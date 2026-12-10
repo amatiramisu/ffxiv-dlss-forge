@@ -43,13 +43,12 @@ namespace forge::nr
 
 	struct status
 	{
-		bool ready = false;  // bridge device and NGX D3D12 are up
+		bool ready = false;  // bridge device and NGX are up
 		bool active = false; // the last frame ran the model
 		bool failed = false; // stopped; `reason` says why
 		bool rebuilding = false;
 		char reason[200] = {};
 		char backend[64] = {};
-		int device = -1;     // config::device of the model device that runs, -1 before the first frame
 		bool d3d12_builtin = false; // D3D12 was selected, Wine's builtin d3d12.dll loaded, and Vulkan runs the model
 		unsigned int work_w = 0, work_h = 0;
 		unsigned int frame_w = 0, frame_h = 0; // selected stage region
@@ -59,7 +58,6 @@ namespace forge::nr
 		bool temporal = false;
 		unsigned int reset_bits = 0;
 		bool mask = false;       // the last frame handed the model a control mask
-		unsigned int mask_w = 0, mask_h = 0;
 		unsigned int passes = 0; // passes that ran last frame
 		pass_status pass[max_passes];
 		uint64_t frames = 0;
@@ -101,6 +99,4 @@ namespace forge::nr
 	// w * h pixels of four floats, converted to `format` (R8, R8G8, R16, R16G16, R16G16B16A16 float, R32 float,
 	// R8G8B8A8); nullptr returns to the painted mask. A probe picture switches the control mask on by itself.
 	void set_probe_mask(const float *rgba, unsigned int w, unsigned int h, DXGI_FORMAT format);
-	// Parameters the snippet reads at every evaluate; a change to any other one rebuilds the feature.
-	bool is_live_parameter(const char *name);
 }
