@@ -96,6 +96,7 @@ namespace
 	Parameter *g_own_params = nullptr;
 	bool g_logged_untracked = false;
 	std::atomic<bool> g_nr_on { false }; // the NR bridge holds resources for the game's frame
+	std::atomic<bool> g_nr_release_pending { false }; // deferred NR release from hk_ReleaseFeature (off the render thread)
 
 	// No reference is held: the context belongs to the game's device, and ReShade clears it before that device goes.
 	// Guarded by g_native_lock so unwrap(dev) never races with clear_native_context.
@@ -428,6 +429,7 @@ namespace
 				forge::nr::release();
 				g_nr_on = false;
 			}
+			g_nr_release_pending.store(false, std::memory_order_relaxed);
 			return false;
 		}
 		const auto position = s.nr.selected_stage();
@@ -717,6 +719,7 @@ namespace
 		log_effective(rec->native ? "DLSS feature created on the native device context" : "DLSS feature created", e);
 		publish(rec.get());
 		g_features.push_back(std::move(rec));
+		g_nr_release_pending.store(false, std::memory_order_release);
 		return res;
 	}
 
@@ -910,8 +913,8 @@ namespace
 			}
 			if (g_features.empty() && g_nr_on)
 			{
-				forge::nr::release();
-				g_nr_on = false;
+				forge::nr::invalidate();
+				g_nr_release_pending.store(true, std::memory_order_release);
 			}
 			publish(g_features.empty() ? nullptr : g_features.back().get());
 		}
@@ -930,6 +933,7 @@ namespace
 		forge::motion_diagnostics::detach();
 		forge::nr::detach();
 		g_nr_on = false;
+		g_nr_release_pending.store(false, std::memory_order_relaxed);
 		publish(nullptr);
 		FORGE_LOG("NGX %s: forge state cleared", why);
 	}
@@ -1121,6 +1125,17 @@ namespace
 		~present_lock() { ReleaseSRWLockExclusive(&g_feature_lock); }
 	};
 
+	void flush_pending_nr_release_locked()
+	{
+		if (!g_nr_release_pending.exchange(false, std::memory_order_acq_rel))
+			return;
+		if (g_features.empty() && g_nr_on)
+		{
+			forge::nr::release();
+			g_nr_on = false;
+		}
+	}
+
 	// With g_feature_lock held: the model goes when DLSS 5 is off; true while the Present stage runs
 	bool present_stage_locked(const forge::settings &s)
 	{
@@ -1128,6 +1143,7 @@ namespace
 		{
 			if (g_nr_on) forge::nr::release();
 			g_nr_on = false;
+			g_nr_release_pending.store(false, std::memory_order_relaxed);
 			return false;
 		}
 		return s.nr.selected_stage() == forge::nr::stage::present;
@@ -1145,15 +1161,19 @@ void forge::ngx_hook::present_frame(ID3D11DeviceContext *ctx, ID3D11Resource *im
 {
 	const forge::settings s = forge::get_settings();
 	const bool off = !s.enabled || !s.nr.enabled;
+	const bool pending_release = g_nr_release_pending.load(std::memory_order_acquire);
 	diagnostics = diagnostics && (s.motion_capture || forge::motion_diagnostics::active());
-	if (!run_model && !diagnostics && !(off && g_nr_on.load(std::memory_order_relaxed)))
+	if (!run_model && !diagnostics && !pending_release && !(off && g_nr_on.load(std::memory_order_relaxed)))
 		return;
 	present_lock lock(ctx);
 	if (present_stage_locked(s) && run_model)
 	{
+		g_nr_release_pending.store(false, std::memory_order_relaxed);
 		g_nr_on = true;
 		forge::nr::run_present(unwrap(ctx), image, s.nr, linear_hdr, frame_serial);
 	}
+	else
+		flush_pending_nr_release_locked();
 	if (diagnostics)
 		forge::motion_diagnostics::present(unwrap(ctx), s, image, color_space);
 }
@@ -1181,6 +1201,7 @@ DWORD forge::ngx_hook::evaluate_thread()
 void forge::ngx_hook::present_nr(ID3D11DeviceContext *ctx, ID3D11Resource *back_buffer, bool linear_hdr, unsigned int color_space)
 {
 	lock_guard lock(g_feature_lock);
+	flush_pending_nr_release_locked();
 	const forge::settings s = forge::get_settings();
 	if (present_stage_locked(s))
 	{
