@@ -4,6 +4,11 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ZIG="${ZIG:-$(command -v zig || realpath ../../tools/ziglang/ziglang/zig)}"
 mkdir -p build
+version=${FORGE_VERSION:-$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo v1.3.2)}
+if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+	echo "Expected FORGE_VERSION in vX.Y.Z format" >&2
+	exit 1
+fi
 
 COMMON=(-target x86_64-windows-gnu -std=c++20 -O2 -fno-sanitize=all -fno-exceptions -fno-rtti
 	-Wall -Wno-unused-function -Wno-missing-braces -Wno-unknown-attributes -Wno-date-time
@@ -18,7 +23,7 @@ if grep -nE '(get_back_buffer|get_current_back_buffer|get_resource_desc|get_reso
 	exit 1
 fi
 
-"$ZIG" c++ "${COMMON[@]}" -shared -o build/ffxiv-dlss-forge.addon64 src/addon.cpp "${CORE[@]}" -ladvapi32 -luser32 -lversion
+"$ZIG" c++ "${COMMON[@]}" -shared -o build/ffxiv-dlss-forge.addon64 -DFORGE_VERSION=\"$version\" src/addon.cpp src/updates.cpp "${CORE[@]}" -lwinhttp -ladvapi32 -luser32 -lversion
 rm -f build/*.lib build/*.pdb
 
 # Test programs only on request (--tests); their sources stay out of the repository

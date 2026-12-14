@@ -2,7 +2,7 @@
 #include "log.h"
 #include <cmath>
 #include <cstring>
-#include <vector>
+#include <reshade_api.hpp>
 
 namespace
 {
@@ -24,10 +24,9 @@ namespace
 		ID3D11ShaderResourceView *vectors = nullptr;
 		ID3D11Texture2D *info = nullptr;
 		ID3D11ShaderResourceView *info_view = nullptr;
-		std::vector<ID3D11ShaderResourceView *> retired; // replaced views; ReShade still binds them until the next binding
 		float values[8] = {};
 		bool valid = false;     // the info texture says valid
-		bool published = false; // a DLSS evaluate since the last end_frame
+		bool published = false; // a DLSS evaluate since the last present
 		uint64_t generation = 0;
 	} g;
 
@@ -113,8 +112,7 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 			FORGE_LOG("motion vectors: no view of the game's vector texture (%ux%u format %d)", d.Width, d.Height, static_cast<int>(d.Format));
 			return;
 		}
-		if (g.vectors != nullptr)
-			g.retired.push_back(g.vectors);
+		safe_release(g.vectors);
 		g.vectors = view;
 		g.source = vectors;
 		g.generation++;
@@ -137,51 +135,86 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 	}
 }
 
-bool forge::motion::end_frame()
+namespace
 {
-	try_guard l;
-	if (!l.held)
-		return false;
-	if (!g.published && g.valid && g.info != nullptr && g.ctx != nullptr)
+	// ReShade copies raw handles into its descriptor tables. Each runtime must own the
+	// corresponding COM references until both descriptors have been replaced.
+	constexpr uint8_t binding_key[16] = { 0x7b, 0x9b, 0xb6, 0x91, 0xdd, 0x34, 0x47, 0x84, 0xaa, 0x5c, 0x7a, 0x2d, 0xd8, 0x38, 0x24, 0x25 };
+	struct binding
 	{
-		g.values[2] = 0.0f;
-		g.ctx->UpdateSubresource(g.info, 0, nullptr, g.values, sizeof(g.values), 0);
-		g.valid = false;
+		ID3D11ShaderResourceView *vectors = nullptr;
+		ID3D11ShaderResourceView *info = nullptr;
+		uint64_t generation = 0;
+
+		void replace(reshade::api::effect_runtime *runtime, ID3D11ShaderResourceView *new_vectors, ID3D11ShaderResourceView *new_info)
+		{
+			const reshade::api::resource_view mv { reinterpret_cast<uint64_t>(new_vectors) };
+			const reshade::api::resource_view meta { reinterpret_cast<uint64_t>(new_info) };
+			runtime->update_texture_bindings(forge::motion::semantic_vectors, mv, mv);
+			runtime->update_texture_bindings(forge::motion::semantic_info, meta, meta);
+			safe_release(vectors);
+			safe_release(info);
+			vectors = new_vectors;
+			info = new_info;
+		}
+	};
+
+	binding *lookup(reshade::api::effect_runtime *runtime)
+	{
+		uint64_t ptr = 0;
+		runtime->get_private_data(binding_key, &ptr);
+		return reinterpret_cast<binding *>(ptr);
 	}
-	g.published = false;
-	return true;
 }
 
-bool forge::motion::get(views &out)
+void forge::motion::present(reshade::api::effect_runtime *runtime)
 {
-	try_guard l;
-	if (!l.held)
-		return false;
-	out.vectors = reinterpret_cast<uint64_t>(g.vectors);
-	out.info = reinterpret_cast<uint64_t>(g.info_view);
-	out.generation = g.generation;
-	return true;
+	binding *current = lookup(runtime);
+	ID3D11ShaderResourceView *vectors, *info;
+	uint64_t generation;
+	{
+		try_guard l;
+		if (!l.held)
+			return;
+		if (!g.published && g.valid && g.info != nullptr && g.ctx != nullptr)
+		{
+			g.values[2] = 0.0f;
+			g.ctx->UpdateSubresource(g.info, 0, nullptr, g.values, sizeof(g.values), 0);
+			g.valid = false;
+		}
+		g.published = false;
+		if (current ? current->generation == g.generation : g.vectors == nullptr)
+			return;
+
+		// Take ownership under the same lock as release(), then call ReShade outside it.
+		generation = g.generation;
+		vectors = g.vectors;
+		info = g.info_view;
+		if (vectors) vectors->AddRef();
+		if (info) info->AddRef();
+	}
+	if (!current)
+	{
+		current = new binding;
+		runtime->set_private_data(binding_key, reinterpret_cast<uint64_t>(current));
+	}
+	current->replace(runtime, vectors, info);
+	current->generation = generation;
 }
 
-bool forge::motion::bound(uint64_t generation)
+void forge::motion::unbind(reshade::api::effect_runtime *runtime)
 {
-	try_guard l;
-	if (!l.held)
-		return false;
-	if (generation != g.generation)
-		return true;
-	for (ID3D11ShaderResourceView *v : g.retired)
-		v->Release();
-	g.retired.clear();
-	return true;
+	if (binding *current = lookup(runtime))
+	{
+		runtime->set_private_data(binding_key, 0);
+		current->replace(runtime, nullptr, nullptr);
+		delete current;
+	}
 }
 
 void forge::motion::release()
 {
 	guard l;
-	for (ID3D11ShaderResourceView *v : g.retired)
-		v->Release();
-	g.retired.clear();
 	safe_release(g.vectors);
 	safe_release(g.info_view);
 	safe_release(g.info);

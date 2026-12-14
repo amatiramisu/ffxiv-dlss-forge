@@ -11,6 +11,7 @@
 #include "nr_bridge.h"
 #include "nr_dll.h"
 #include "settings.h"
+#include "updates.h"
 
 #include <array>
 #include <atomic>
@@ -19,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -1076,8 +1078,45 @@ namespace
 		}
 	}
 
+	bool check_updates = true;
+	int64_t last_update_check = 0;
+	forge::updates::release latest;
+
+	void draw_version()
+	{
+		ImGui::TextDisabled("DLSS Forge %s", forge::updates::installed);
+		if (!check_updates)
+			return;
+		if (forge::updates::newer(latest.tag))
+		{
+			char label[64];
+			snprintf(label, sizeof(label), "%s available", latest.tag);
+			ImGui::SameLine();
+			ImGui::TextLinkOpenURL(label, forge::updates::releases);
+		}
+
+		const int64_t now = std::time(nullptr);
+		if (forge::updates::due(now, last_update_check) && forge::updates::start())
+		{
+			last_update_check = now;
+			reshade::set_config_value(nullptr, section, "LastUpdateCheck", now);
+		}
+	}
+
+	// Collect the result even if the user closed the window while the request was in flight.
+	void poll_updates()
+	{
+		forge::updates::release result;
+		if (forge::updates::poll(result) && check_updates && result.tag[0])
+		{
+			latest = result;
+			reshade::set_config_value(nullptr, section, "LatestRelease", static_cast<const char *>(latest.tag));
+		}
+	}
+
 	void draw_overlay(reshade::api::effect_runtime *)
 	{
+		draw_version();
 		const forge::settings before = forge::get_settings();
 		forge::settings s = before;
 		const forge::ngx_hook::stats st = forge::ngx_hook::get_stats();
@@ -1177,6 +1216,9 @@ namespace
 
 		if (ImGui::TreeNode("Diagnostics"))
 		{
+			if (ImGui::Checkbox("Check for updates", &check_updates))
+				reshade::set_config_value(nullptr, section, "CheckForUpdates", check_updates);
+			ImGui::SetItemTooltip("Check GitHub for a stable Forge release once a day when this window is open.");
 			const auto ds = forge::desktop::get();
 			if (ds.attached)
 			{
@@ -1345,8 +1387,12 @@ namespace
 		if (dot != nullptr)
 			wcscpy(dot, L".log");
 		forge::log::open(path);
-		FORGE_LOG("FFXIV DLSS Forge (built " __DATE__ " " __TIME__ ")");
+		FORGE_LOG("FFXIV DLSS Forge %s (built " __DATE__ " " __TIME__ ")", forge::updates::installed);
 		control_paths(module);
+		check_updates = read_int("CheckForUpdates", 1) != 0;
+		reshade::get_config_value(nullptr, section, "LastUpdateCheck", last_update_check);
+		size_t size = sizeof(latest.tag) - 1;
+		reshade::get_config_value(nullptr, section, "LatestRelease", latest.tag, &size);
 
 		forge::ngx_hook::claim_indicator();
 		load_settings();
@@ -1369,8 +1415,6 @@ namespace
 		if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d11)
 			forge::desktop::attach(static_cast<HWND>(swapchain->get_hwnd()));
 	}
-
-	uint64_t g_bound_motion = UINT64_MAX; // generation of the motion vector views ReShade binds; a new runtime binds again
 
 	// Present-stage DLSS 5 keeps one order with ReShade's effects in every frame. With game UI, the model runs right
 	// before the first UI draw: after the effects an add-on such as REST renders before the UI, ahead of ReShade's own
@@ -1434,7 +1478,6 @@ namespace
 
 	void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
 	{
-		g_bound_motion = UINT64_MAX;
 		g_runtime = runtime;
 		// Every add-on registered its callbacks when it loaded, and the game draws nothing before its swapchain exists
 		if (!g_present_last)
@@ -1443,6 +1486,7 @@ namespace
 
 	void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 	{
+		forge::motion::unbind(runtime);
 		if (g_runtime == runtime)
 			g_runtime = nullptr;
 	}
@@ -1655,25 +1699,6 @@ namespace
 		if (type != reshade::api::indirect_command::dispatch)
 			before_ui(cmd_list);
 		return false;
-	}
-
-	// ReShade keeps semantic bindings across effect reloads; they change only when the game's vector texture changes.
-	// While the render thread publishes new views, binding waits for the next frame.
-	bool g_retire_motion = false; // the views ReShade bound before still wait for release
-	void bind_motion(reshade::api::effect_runtime *runtime)
-	{
-		forge::motion::views v;
-		if (!forge::motion::get(v))
-			return;
-		if (v.generation != g_bound_motion)
-		{
-			runtime->update_texture_bindings(forge::motion::semantic_vectors, reshade::api::resource_view { v.vectors }, reshade::api::resource_view { v.vectors });
-			runtime->update_texture_bindings(forge::motion::semantic_info, reshade::api::resource_view { v.info }, reshade::api::resource_view { v.info });
-			g_bound_motion = v.generation;
-			g_retire_motion = true;
-		}
-		if (g_retire_motion && forge::motion::bound(v.generation))
-			g_retire_motion = false;
 	}
 
 	// Once per kind: UI draws Forge cannot reach on the render thread, logged while the Present stage is selected
@@ -1919,8 +1944,8 @@ namespace
 		if (!g_present_last)
 			register_behind_addons(); // a runtime that started before Forge loaded
 		poll_control(runtime);
-		forge::motion::end_frame();
-		bind_motion(runtime);
+		poll_updates();
+		forge::motion::present(runtime);
 		auto *swapchain = reinterpret_cast<IDXGISwapChain *>(runtime->get_native());
 		ID3D11Texture2D *back_buffer = nullptr;
 		if (swapchain == nullptr || FAILED(swapchain->GetBuffer(0, __uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&back_buffer))) || back_buffer == nullptr)
@@ -2095,9 +2120,9 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 	reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
 	reshade::unregister_event<reshade::addon_event::init_swapchain>(&on_init_swapchain);
 	forge::desktop::release();
+	if (g_runtime)
+		forge::motion::unbind(g_runtime);
 	g_runtime = nullptr;
-	g_bound_motion = UINT64_MAX;
-	g_retire_motion = false;
 	g_nr_deferred = false;
 	g_imm_ui.store(false, std::memory_order_relaxed);
 	g_before_ui_armed.store(false, std::memory_order_relaxed);

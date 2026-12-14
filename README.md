@@ -7,6 +7,8 @@ A ReShade add-on for FFXIV's DLSS(5) specifically for Linux: DLAA, render resolu
 Download the zip from [Releases](https://github.com/amatiramisu/ffxiv-dlss-forge/releases) and extract `ffxiv-dlss-forge.addon64` next to `ffxiv_dx11.exe`. 
 Select NVIDIA DLSS in the game's Graphics Settings. Use the ReShade Overlay for the Forge.
 
+Opening DLSS Forge checks GitHub for a stable release at most once every 24 hours. Click the version notice to open the release page. To turn this off, clear **Check for updates** under **Diagnostics** or set CheckForUpdates=0 in the FFXIV_DLSS_FORGE section of ReShade.ini before launching the game.
+
 DLSS 5 needs `nvngx_dlssnr.dll` next to `ffxiv_dx11.exe`.
 DSR / DL-DSR desktop resolutions on Linux require [proton-wineland-ffxiv](https://github.com/amatiramisu/proton-wineland-ffxiv) (use the release zip unless building from source).
 
@@ -24,6 +26,8 @@ Could be helpful if this ever get found. Could not. Don't care.
 ```
 
 The build needs zig. `build.sh` writes the add-on to `build/`. `build_shaders.sh` regenerates `src/nr_shaders.h` with Microsoft's `d3dcompiler_47.dll` under Proton.
+
+The build uses the nearest release tag for the version shown in the overlay. Set FORGE_VERSION=v1.3.3 when building that release before tagging it or from an archive without Git history.
 
 ## License
 
