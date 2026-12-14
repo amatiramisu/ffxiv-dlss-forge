@@ -6,7 +6,7 @@
 
 namespace forge::nr
 {
-	// SR scales motion to render pixels. Convert those pixels to UV before NR guide packing.
+	// SR scales motion to pixels on its declared motion grid. Jitter remains in render pixels.
 	inline float motion_to_uv(float scale, unsigned int extent)
 	{
 		return extent != 0 && std::isfinite(scale) ? scale / static_cast<float>(extent) : 0.0f;
@@ -30,7 +30,7 @@ namespace forge::nr
 		uint64_t mask_revision = 0;
 		stage position = stage::after_upscaling;
 		float white = 1.0f;
-		bool hdr = false, temporal = false, motion_jittered = false, mask = false, estimate = false;
+		bool hdr = false, temporal = false, motion_low_res = true, motion_jittered = false, mask = false, estimate = false;
 
 		bool operator==(const history_key &) const = default;
 	};

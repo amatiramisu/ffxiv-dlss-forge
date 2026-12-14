@@ -8,8 +8,9 @@ namespace reshade::api { struct effect_runtime; }
 // The game's DLSS motion vectors for ReShade effects. The vector texture comes from the DLSS evaluate, so an effect
 // that runs before DLSS in the frame reads the vectors of the same frame. A 2x1 info texture describes them:
 //   texel 0: scale from a stored vector to a UV offset (x, y), valid (1 or 0), 0
-//   texel 1: the render rectangle in the vector texture, UV offset (x, y) and UV size (w, h)
-// An effect samples FORGE_MOTIONVECTORS at info1.xy + uv * info1.zw and multiplies by info0.xy. The result points from
+//   texel 1: the logical motion rectangle in the vector texture, UV offset (x, y) and UV size (w, h)
+// Sample FORGE_MOTIONVECTORS at info1.xy + uv * info1.zw with clamp addressing for rectangles that extend
+// past the last texel. Multiply the sampled vector by info0.xy. The result points from
 // the current pixel to its position in the previous frame. info0.z is 0 when the game evaluated no DLSS in the last
 // frame; without the add-on, ReShade binds an empty texture and it reads 0 too.
 namespace forge::motion

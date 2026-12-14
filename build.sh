@@ -4,7 +4,12 @@ set -euo pipefail
 cd "$(dirname "$0")"
 ZIG="${ZIG:-$(command -v zig || realpath ../../tools/ziglang/ziglang/zig)}"
 mkdir -p build
-version=${FORGE_VERSION:-$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || echo v1.3.2)}
+version=${FORGE_VERSION:-}
+if [[ -z "$version" ]]; then
+	# An untagged release build or source archive may be ahead of the local tags.
+	tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || true)
+	version=$(printf '%s\n' v1.3.4 "$tag" | sort -V | tail -n 1)
+fi
 if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 	echo "Expected FORGE_VERSION in vX.Y.Z format" >&2
 	exit 1
@@ -23,7 +28,10 @@ if grep -nE '(get_back_buffer|get_current_back_buffer|get_resource_desc|get_reso
 	exit 1
 fi
 
-"$ZIG" c++ "${COMMON[@]}" -shared -o build/ffxiv-dlss-forge.addon64 -DFORGE_VERSION=\"$version\" src/addon.cpp src/updates.cpp "${CORE[@]}" -lwinhttp -ladvapi32 -luser32 -lversion
+# ReShade reads the Windows file version when registering an add-on.
+number=${version#v}
+"$ZIG" rc /d "FORGE_VERSION_NUMBERS=${number//./,},0" /d "FORGE_VERSION_TEXT=\"$number\"" -- src/version.rc build/version.res
+"$ZIG" c++ "${COMMON[@]}" -shared -o build/ffxiv-dlss-forge.addon64 -DFORGE_VERSION=\"$version\" src/addon.cpp src/updates.cpp "${CORE[@]}" build/version.res -lwinhttp -ladvapi32 -luser32 -lversion
 rm -f build/*.lib build/*.pdb
 
 # Test programs only on request (--tests); their sources stay out of the repository

@@ -13,7 +13,8 @@ namespace forge::nr
 		float encoding[4];
 		float motion_map[4];
 		uint32_t modes[4];
-		float compare[4];
+		float compare[2];
+		float motion_offset[2];
 		float mask_env[4];
 		float mask_near[4];
 		float mask_far[4];

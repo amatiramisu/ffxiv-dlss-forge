@@ -2,6 +2,7 @@
 #include "log.h"
 
 #include <windows.h>
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <vector>
@@ -253,6 +254,13 @@ namespace forge::nr
 			if (!im.read(rd.s->raw, rd.bytes.data(), rd.s->rsize))
 				rd.bytes.clear();
 		}
+		// 310.8.0 accepts a control mask but has no blend selector. Only infer this
+		// from a readable set of parameter names, independent of the weight table.
+		const auto has_key = [&](const char *key) {
+			return std::search(rd.bytes.begin(), rd.bytes.end(), key, key + std::strlen(key) + 1) != rd.bytes.end();
+		};
+		if (has_key("DLSSNR.ControlMask"))
+			d.mask_blend = has_key("DLSSNR.MaskBlendMode");
 		for (const rcdata &r : resources)
 		{
 			if (std::strncmp(r.name, "WEIGHTS_", 8) != 0 || d.count >= 8)

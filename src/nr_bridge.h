@@ -22,12 +22,13 @@ namespace forge::nr
 		ID3D11Resource *depth = nullptr;
 		ID3D11Resource *motion = nullptr;
 		unsigned int depth_x = 0, depth_y = 0, motion_x = 0, motion_y = 0;
-		unsigned int guide_w = 0, guide_h = 0; // active depth rectangle
-		unsigned int motion_w = 0, motion_h = 0; // active motion rectangle; zero uses the depth rectangle
-		float mv_scale_x = 1.0f, mv_scale_y = 1.0f; // SR motion scale in render pixels
+		unsigned int guide_w = 0, guide_h = 0; // logical depth rectangle
+		unsigned int motion_w = 0, motion_h = 0; // logical motion rectangle; zero uses the depth rectangle
+		float mv_scale_x = 1.0f, mv_scale_y = 1.0f; // SR scale in pixels of the motion grid
 		unsigned int render_w = 0, render_h = 0; // zero uses the motion rectangle
 		float jitter_x = 0.0f, jitter_y = 0.0f; // raster jitter in render pixels
-		bool motion_jittered = false;
+		bool motion_low_res = true; // raster grid if set, otherwise the stable output grid
+		bool motion_jittered = false; // whether the displacement itself already includes jitter
 		bool depth_inverted = false;
 		bool hdr = false;                     // the frame is linear HDR (DLSS IsHDR); otherwise display-referred
 		bool reset = false;
@@ -49,6 +50,7 @@ namespace forge::nr
 		bool rebuilding = false;
 		char reason[200] = {};
 		char backend[64] = {};
+		bool vulkan = false; // actual backend, including fallback from Wine's builtin D3D12
 		bool d3d12_builtin = false; // D3D12 was selected, Wine's builtin d3d12.dll loaded, and Vulkan runs the model
 		unsigned int work_w = 0, work_h = 0;
 		unsigned int frame_w = 0, frame_h = 0; // selected stage region

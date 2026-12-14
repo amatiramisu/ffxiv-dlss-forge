@@ -22,6 +22,7 @@ namespace forge::nr
 	{
 		bool found = false;       // file opened and parsed
 		bool table = false;       // descriptor table located (false: only the resources are known)
+		bool mask_blend = true;   // keep newer controls available when the parameter names cannot be read
 		wchar_t path[260] = {};
 		char version[32] = {};    // FileVersion from the version resource, empty when absent
 		unsigned int count = 0;

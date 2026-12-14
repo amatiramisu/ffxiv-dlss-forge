@@ -93,6 +93,8 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 		return;
 	tex->GetDesc(&d);
 	tex->Release();
+	if (x >= d.Width || y >= d.Height)
+		return;
 
 	if (vectors != g.source)
 	{

@@ -68,6 +68,11 @@ namespace forge::nr
 			near_band.on = false;
 			far_band.on = false;
 		}
+
+		unsigned int blend_mode(bool supported) const
+		{
+			return supported && blend >= 1 && blend <= 3 ? static_cast<unsigned int>(blend) : 0u;
+		}
 	};
 
 	// Six learned decoder weight-steering dimensions (0 .. 2, 1 = vanilla NVIDIA weights),

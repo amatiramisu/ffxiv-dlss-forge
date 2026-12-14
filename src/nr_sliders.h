@@ -16,6 +16,7 @@ namespace forge::nr::sliders
 	PFN_vkGetInstanceProcAddr wrapped_gipa();
 	PFN_vkGetDeviceProcAddr wrapped_gdpa();
 
-	// Updates target slider values applied to whichever supported network is active. Cheap to call every frame.
-	void set_values(const neural_sliders &s);
+	// Record pending weight copies before the first evaluation. True when the
+	// weights changed on this frame, including after asynchronous preparation.
+	bool apply(VkCommandBuffer cmd, const neural_sliders &s);
 }

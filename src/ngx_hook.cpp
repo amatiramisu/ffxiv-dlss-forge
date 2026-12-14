@@ -404,21 +404,6 @@ namespace
 			g_stats.history_count++;
 	}
 
-	// Depth and motion cover the render subrect, also where it exceeds the render size the DLSS feature was created
-	// with: under Game decides, FFXIV creates the feature at the optimal size and renders and evaluates the full
-	// subrect. Clamped to the texture from the guide's origin.
-	unsigned int guide_extent(ID3D11Resource *texture, unsigned int origin, unsigned int want, bool height)
-	{
-		ID3D11Texture2D *t = nullptr;
-		if (texture == nullptr || FAILED(texture->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&t))))
-			return want;
-		D3D11_TEXTURE2D_DESC d = {};
-		t->GetDesc(&d);
-		t->Release();
-		const unsigned int size = height ? d.Height : d.Width;
-		return origin >= size ? 0 : (want < size - origin ? want : size - origin);
-	}
-
 	bool run_nr(ID3D11DeviceContext *ctx, const Parameter *p, const feature_record &r, const forge::settings &s, ID3D11Resource *out,
 		unsigned int bx, unsigned int by, unsigned int rw, unsigned int rh, bool dlss_ok, bool reset, forge::nr::stage at)
 	{
@@ -465,11 +450,12 @@ namespace
 		f.depth_y = get_uint_or(p, name::depth_subrect_y, 0);
 		f.motion_x = get_uint_or(p, name::mv_subrect_x, 0);
 		f.motion_y = get_uint_or(p, name::mv_subrect_y, 0);
-		f.guide_w = guide_extent(f.depth, f.depth_x, rw, false);
-		f.guide_h = guide_extent(f.depth, f.depth_y, rh, true);
-		const bool low_res = (r.eff.flags & flag_mv_low_res) != 0;
-		f.motion_w = low_res ? guide_extent(f.motion, f.motion_x, rw, false) : r.out_w;
-		f.motion_h = low_res ? guide_extent(f.motion, f.motion_y, rh, true) : r.out_h;
+		// Normalization uses the full logical grid. The packer clamps texture reads independently.
+		f.guide_w = rw;
+		f.guide_h = rh;
+		f.motion_low_res = (r.eff.flags & flag_mv_low_res) != 0;
+		f.motion_w = f.motion_low_res ? rw : r.out_w;
+		f.motion_h = f.motion_low_res ? rh : r.out_h;
 		f.render_w = rw;
 		f.render_h = rh;
 		get_f(p, name::jitter_x, &f.jitter_x);
@@ -866,9 +852,8 @@ namespace
 				sy = 1.0f;
 			const bool low_res = (rec->flags & flag_mv_low_res) != 0;
 			const unsigned int mx = get_uint_or(p, name::mv_subrect_x, 0), my = get_uint_or(p, name::mv_subrect_y, 0);
-			const unsigned int mw = guide_extent(motion, mx, low_res ? rw : rec->out_w, false);
-			const unsigned int mh = guide_extent(motion, my, low_res ? rh : rec->out_h, true);
-			forge::motion::publish(native_run, motion, mx, my, mw, mh, sx, sy);
+			// A partial texture still describes motion in pixels of the full grid.
+			forge::motion::publish(native_run, motion, mx, my, low_res ? rw : rec->out_w, low_res ? rh : rec->out_h, sx, sy);
 		}
 		run_nr(run, p, *rec, s, out, bx, by, rw, rh, succeeded(res), game_reset != 0 || touched_reset, forge::nr::stage::after_upscaling);
 		if (capturing) forge::motion_diagnostics::finish(native_run, s, forge::nr::get_status());

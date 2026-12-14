@@ -478,7 +478,7 @@ namespace
 	}
 
 	// The controls of one pass, the same for every pass
-	void draw_pass(forge::nr::config &c, unsigned int i, bool &changed)
+	void draw_pass(forge::nr::config &c, unsigned int i, bool mask_blend_supported, bool &changed)
 	{
 		const forge::nr::tuning now = c.resolve(i);
 		forge::nr::tuning inh = i == 0 ? now : c.resolve(0);
@@ -492,6 +492,10 @@ namespace
 		changed |= value_slider("Tone Intensity", p.tone, inh.tone, 0.0f, 1.0f);
 
 		nr_heading("Model Automask");
+		const bool mask_only = c.mask.enabled && c.mask.blend_mode(mask_blend_supported) == 0;
+		if (mask_only)
+			ImGui::TextDisabled("Developer masking replaces automask.");
+		ImGui::BeginDisabled(mask_only);
 		{
 			const bool inh_mask = p.auto_mask < 0;
 			bool mask = inh_mask ? inh.auto_mask : p.auto_mask != 0;
@@ -506,13 +510,14 @@ namespace
 		if (i == 0)
 		{
 			ImGui::SameLine();
-			ImGui::BeginDisabled(!now.auto_mask);
+			ImGui::BeginDisabled(!now.auto_mask || now.intensity == 0.0f);
 			changed |= ImGui::Checkbox("Show Mask", &c.show_automask);
-			ImGui::SetItemTooltip("Pass 1 character mask in red (pauses later passes).");
+			ImGui::SetItemTooltip("Estimates character influence in red at the current intensity and mask settings. Pauses later passes.");
 			ImGui::EndDisabled();
 		}
 		ImGui::BeginDisabled(!now.auto_mask);
 		changed |= character_control(p.skin, inh.skin, now.structure);
+		ImGui::EndDisabled();
 		ImGui::EndDisabled();
 
 		nr_heading("Models");
@@ -587,10 +592,16 @@ namespace
 		return changed;
 	}
 
-	void draw_neural_sliders(forge::nr::config &c, bool &changed)
+	void draw_neural_sliders(forge::nr::config &c, bool &changed, const forge::nr::status &st)
 	{
 		if (!ImGui::TreeNode("Neural sliders"))
 			return;
+		if (st.ready && !st.vulkan)
+		{
+			ImGui::TextDisabled("Neural sliders require the Vulkan backend.");
+			ImGui::TreePop();
+			return;
+		}
 
 		static constexpr const char *slider_labels[forge::nr::neural_slider_count] = {
 			"Lighting Boost",
@@ -702,6 +713,7 @@ namespace
 			c.passes = c.pass_count();
 			changed = true;
 		}
+		const bool mask_blend_supported = forge::nr::snippet_info().mask_blend;
 		if (ImGui::BeginTabBar("##passes", ImGuiTabBarFlags_FittingPolicyScroll))
 		{
 			for (unsigned int i = 0; i < c.pass_count(); ++i)
@@ -711,7 +723,7 @@ namespace
 				if (ImGui::BeginTabItem(name))
 				{
 					ImGui::PushID(static_cast<int>(i));
-					draw_pass(c, i, changed);
+					draw_pass(c, i, mask_blend_supported, changed);
 					ImGui::PopID();
 					ImGui::EndTabItem();
 				}
@@ -720,7 +732,7 @@ namespace
 		}
 
 		ImGui::Spacing();
-		draw_neural_sliders(c, changed);
+		draw_neural_sliders(c, changed, st);
 
 		nr_heading("Developer Masking");
 		forge::nr::masking &m = c.mask;
@@ -731,8 +743,13 @@ namespace
 		changed |= ImGui::Checkbox("Show Masks", &m.show);
 		ImGui::SetItemTooltip("Near band: blue. Far band: violet.");
 		ImGui::SameLine();
-		ImGui::SetNextItemWidth(220.0f);
-		changed |= ImGui::Combo("##blend", &m.blend, "Mask only (automask off)\0Average with automask\0Minimum with automask\0Maximum with automask\0", -1);
+		if (mask_blend_supported)
+		{
+			ImGui::SetNextItemWidth(220.0f);
+			changed |= ImGui::Combo("##blend", &m.blend, "Mask only (automask off)\0Average with automask\0Minimum with automask\0Maximum with automask\0", -1);
+		}
+		else
+			ImGui::TextDisabled("Mask only (this DLL has no blend modes)");
 		if (ImGui::BeginTable("##groups", 4, ImGuiTableFlags_SizingStretchProp))
 		{
 			ImGui::TableSetupColumn("Group", ImGuiTableColumnFlags_WidthFixed, 150.0f);
@@ -773,13 +790,14 @@ namespace
 			ImGui::SetItemTooltip("Off shows the original frame while the model still runs.");
 			ImGui::SetNextItemWidth(nr_width);
 			changed |= ImGui::Combo("Compare", &c.compare, "Off\0Side by side\0Wipe\0", -1);
-			if (c.compare != 0)
+			if (c.compare == 2)
 			{
 				ImGui::SetNextItemWidth(nr_width);
 				changed |= snap_slider("Split", &c.split, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp, 0.01f);
 				ImGui::SameLine();
-				changed |= ImGui::Checkbox("Swap sides", &c.swap);
 			}
+			if (c.compare != 0)
+				changed |= ImGui::Checkbox("Swap sides", &c.swap);
 			ImGui::SetNextItemWidth(nr_width);
 			changed |= ImGui::Combo("Debug view", &c.debug_view, "Off\0Model input\0Model output\0Difference x20\0", -1);
 			changed |= ImGui::Checkbox("Frame log", &c.frame_log);

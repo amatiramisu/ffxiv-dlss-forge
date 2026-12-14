@@ -23,7 +23,7 @@ namespace forge::nr::sliders
 		constexpr uint32_t dlr1_magic = 0x31524C44u; // "DLR1"
 		constexpr uint32_t dlr1_version = 1u;
 		constexpr uint32_t max_blocks = 8u;
-		// nr_bridge keeps ring = 3 frames in flight and calls set_values once per frame;
+		// nr_bridge keeps ring = 3 frames in flight and calls apply once per frame;
 		// at most 2 presets * 3 frames = 6 slots can be live on the GPU simultaneously.
 		constexpr uint32_t staging_slots = 8u;
 
@@ -999,10 +999,10 @@ namespace forge::nr::sliders
 			}
 		}
 
-		void maybe_upload_locked(VkCommandBuffer cmd)
+		bool maybe_upload_locked(VkCommandBuffer cmd)
 		{
 			if (g.heaps.empty() || g.real_copy_buffer == nullptr || g.real_barrier == nullptr)
-				return;
+				return false;
 
 			bool need_preset[2] = { false, false };
 			for (const bound_heap &h : g.heaps)
@@ -1018,7 +1018,7 @@ namespace forge::nr::sliders
 			if (!need_preset[0] && !need_preset[1])
 			{
 				g.uploaded_gen = g.target_gen;
-				return;
+				return false;
 			}
 
 			uint32_t slot_for[2] = { UINT32_MAX, UINT32_MAX };
@@ -1043,7 +1043,7 @@ namespace forge::nr::sliders
 					continue;
 				}
 				if (!ensure_staging_locked())
-					return;
+					return false;
 				const uint32_t slot = g.staging_next++ % staging_slots;
 				synthesize_preset_locked(pd, g.target, g.staging_ptr + slot * g.staging_slot_bytes);
 				g.cached_slot[pidx] = slot;
@@ -1114,6 +1114,7 @@ namespace forge::nr::sliders
 				if (all_synced)
 					g.uploaded_gen = g.target_gen;
 			}
+			return any_dirty;
 		}
 
 		// ---- Wrapped Vulkan device entry points handed to NGX ----
@@ -1218,8 +1219,6 @@ namespace forge::nr::sliders
 				{
 					g.seq_mode = 0;
 					g.seq_count = 0;
-					if (!g.heaps.empty() && g.uploaded_gen != g.target_gen)
-						maybe_upload_locked(commandBuffer);
 				}
 				else if (kind >= 2 && kind <= 6)
 				{
@@ -1445,7 +1444,7 @@ namespace forge::nr::sliders
 	PFN_vkGetInstanceProcAddr wrapped_gipa() { return &hook_gipa; }
 	PFN_vkGetDeviceProcAddr wrapped_gdpa() { return &hook_gdpa; }
 
-	void set_values(const neural_sliders &s)
+	bool apply(VkCommandBuffer cmd, const neural_sliders &s)
 	{
 		AcquireSRWLockExclusive(&g.lock);
 		if (g.target != s)
@@ -1459,6 +1458,8 @@ namespace forge::nr::sliders
 						start_prepare_locked(h.preset - 1);
 			}
 		}
+		const bool changed = g.uploaded_gen != g.target_gen && maybe_upload_locked(cmd);
 		ReleaseSRWLockExclusive(&g.lock);
+		return changed;
 	}
 }

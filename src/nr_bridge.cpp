@@ -287,7 +287,9 @@ namespace
 		PFN_D3D12_CreateFeature create = nullptr;
 		PFN_D3D12_EvaluateFeature evaluate = nullptr;
 		PFN_D3D12_ReleaseFeature release_feature = nullptr;
+		Handle *pending_release = nullptr; // creation returned a feature but its submission timed out
 		bool ngx_ready = false;
+		bool mask_blend_supported = true;
 		bool ready_published = false;
 		Parameter *caps = nullptr;
 		Parameter *params = nullptr;
@@ -463,25 +465,23 @@ namespace
 	{
 		if (g.fence12 == nullptr)
 			return true;
-		if (g.fence12->GetCompletedValue() >= value)
-			return true;
-		if (g.event == nullptr)
-			return false;
 		const ULONGLONG deadline = GetTickCount64() + timeout_ms;
-		while (g.fence12->GetCompletedValue() < value)
+		for (;;)
 		{
+			const UINT64 completed = g.fence12->GetCompletedValue();
+			if (completed == UINT64_MAX) // device removed
+				return false;
+			if (completed >= value)
+				return true;
 			const ULONGLONG now = GetTickCount64();
-			if (now >= deadline)
-				return g.fence12->GetCompletedValue() >= value;
+			if (g.event == nullptr || now >= deadline)
+				return false;
 			if (FAILED(g.fence12->SetEventOnCompletion(value, g.event)))
 				return false;
 			const DWORD wait_r = WaitForSingleObject(g.event, static_cast<DWORD>(deadline - now));
-			if (wait_r == WAIT_TIMEOUT)
-				return g.fence12->GetCompletedValue() >= value;
-			if (wait_r != WAIT_OBJECT_0)
+			if (wait_r != WAIT_OBJECT_0 && wait_r != WAIT_TIMEOUT)
 				return false;
 		}
-		return true;
 	}
 
 	void vk_read_timing(unsigned int s)
@@ -561,16 +561,19 @@ namespace
 	}
 
 	// Waits for everything DXVK has recorded and queued; precedes destroying the shared images
-	void vk_drain()
+	bool vk_drain()
 	{
 		if (g.v.interop == nullptr)
-			return;
+			return true;
 		g.v.interop->FlushRenderingCommands();
 		g.v.interop->LockSubmissionQueue();
-		g.v.queue_idle(g.v.queue);
+		const VkResult result = g.v.queue_idle(g.v.queue);
 		g.v.interop->ReleaseSubmissionQueue();
+		if (result != VK_SUCCESS)
+			return false;
 		for (unsigned int s = 0; s < ring; ++s)
 			vk_slot_ready(s, 0);
+		return true;
 	}
 
 	VkFormat vk_format(DXGI_FORMAT f)
@@ -631,29 +634,6 @@ namespace
 		if (g.v.bind_image(g.v.dev, t.image, t.memory, 0) != VK_SUCCESS)
 			return false;
 
-		// GENERAL is DXVK's layout for these textures; the image enters it before DXVK first uses it
-		const unsigned int s = g.slot;
-		if (!vk_slot_ready(s, 5000))
-			return false;
-		vk_begin(s);
-		VkImageMemoryBarrier b = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
-		b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-		b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-		b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-		b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-		b.image = t.image;
-		b.subresourceRange = vk_color_range;
-		g.v.barrier(g.v.cmd[s], VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr, 1, &b);
-		g.v.end(g.v.cmd[s]);
-		g.slot = (s + 1) % ring;
-		if (!vk_submit(s))
-			return false;
-		if (!vk_slot_ready(s, 5000))
-		{
-			vk_drain(); // ensure the transition cmd is done before caller destroys t.image
-			return false;
-		}
-
 		D3D11_TEXTURE2D_DESC1 d = {};
 		d.Width = w;
 		d.Height = h;
@@ -685,15 +665,22 @@ namespace
 
 	bool wait_idle()
 	{
+		bool done = true;
 		if (g.v.on)
+			done = vk_drain();
+		else if (g.queue != nullptr && g.fence12 != nullptr)
+			done = SUCCEEDED(g.queue->Signal(g.fence12, ++g.fence_value)) && wait_value(g.fence_value, 5000);
+		if (!done)
 		{
-			vk_drain();
-			return true;
+			fail("GPU work has not completed. DLSS NR resources retained until retry.");
+			return false;
 		}
-		if (g.queue == nullptr || g.fence12 == nullptr)
-			return true;
-		g.queue->Signal(g.fence12, ++g.fence_value);
-		return wait_value(g.fence_value, 5000);
+		if (g.pending_release != nullptr)
+		{
+			g.release_feature(g.pending_release);
+			g.pending_release = nullptr;
+		}
+		return true;
 	}
 
 	void publish_pass(unsigned int i)
@@ -705,14 +692,12 @@ namespace
 		ReleaseSRWLockExclusive(&g.lock);
 	}
 
+	// Call only after wait_idle() when a feature exists.
 	void release_pass(unsigned int i)
 	{
 		pass_feature &p = g.pass[i];
 		if (p.handle != nullptr && g.release_feature != nullptr)
-		{
-			wait_idle();
 			g.release_feature(p.handle);
-		}
 		p = pass_feature {};
 		publish_pass(i);
 	}
@@ -726,9 +711,11 @@ namespace
 		g.feature_w = g.feature_h = 0;
 	}
 
-	void release_textures()
+	bool release_resources()
 	{
-		wait_idle();
+		if (!wait_idle())
+			return false;
+		release_features();
 		release_shared_tex(g.proxy);
 		release_shared_tex(g.model[0]);
 		release_shared_tex(g.model[1]);
@@ -749,13 +736,14 @@ namespace
 		g.keep_format = DXGI_FORMAT_UNKNOWN;
 		g.depth_in.release();
 		g.motion_in.release();
+		return true;
 	}
 
 	// Everything tied to the game's D3D11 device. The D3D12 device and NGX stay.
-	void release_device_objects()
+	bool release_device_objects()
 	{
-		release_features();
-		release_textures();
+		if (!release_resources())
+			return false;
 		safe_release(g.pack_color_cs);
 		safe_release(g.pack_guides_cs);
 		safe_release(g.pack_work_cs);
@@ -776,6 +764,7 @@ namespace
 		g.stats_done = g.stats_next;
 		safe_release(g.cb);
 		g.shader_failed = false;
+		return true;
 	}
 
 	// The Vulkan backend on DXVK's device. Without DXVK's interop (native D3D11 on Windows) or a loaded Vulkan
@@ -878,6 +867,7 @@ namespace
 		v.on = true;
 		AcquireSRWLockExclusive(&g.lock);
 		std::strcpy(g.st.backend, "Vulkan (DXVK's device)");
+		g.st.vulkan = true;
 		ReleaseSRWLockExclusive(&g.lock);
 		FORGE_LOG("DLSS NR: Vulkan on DXVK's device (%s, queue family %u, driver heap rebind %s)", pp.deviceName, v.family,
 			v.bind_sets2 != nullptr ? "on" : "unavailable");
@@ -1025,6 +1015,7 @@ namespace
 		g.queue->GetTimestampFrequency(&g.ts_freq);
 		AcquireSRWLockExclusive(&g.lock);
 		std::strcpy(g.st.backend, backend_name);
+		g.st.vulkan = false;
 		ReleaseSRWLockExclusive(&g.lock);
 		FORGE_LOG("DLSS NR: bridge device ready (%s)", backend_name);
 		return true;
@@ -1075,8 +1066,13 @@ namespace
 		}
 		CloseHandle(fh);
 		// A fresh fence starts at 0; every wait value from here on counts up from it
-		if (g.fence12 != nullptr)
-			wait_value(g.fence_value, 5000);
+		if (g.fence12 != nullptr && !wait_value(g.fence_value, 5000))
+		{
+			safe_release(f12);
+			safe_release(g.fence11);
+			fail("D3D12 has not finished using the previous shared fence");
+			return false;
+		}
 		safe_release(g.fence12);
 		g.fence12 = f12;
 		g.fence_value = 0;
@@ -1087,12 +1083,14 @@ namespace
 		return true;
 	}
 
-	void detach_d3d11()
+	bool detach_d3d11()
 	{
-		release_device_objects();
+		if (!release_device_objects())
+			return false;
 		safe_release(g.fence11);
 		safe_release(g.v.interop);
 		safe_release(g.dev11);
+		return true;
 	}
 
 	const feature_common_info *ngx_info()
@@ -1130,6 +1128,7 @@ namespace
 			fail("NGX %s parameter allocation failed", api);
 			return false;
 		}
+		g.mask_blend_supported = forge::nr::snippet_info().mask_blend;
 		g.ngx_ready = true;
 		FORGE_LOG("DLSS NR: NGX %s ready, DLSSNR.Available=1", api);
 		return true;
@@ -1235,7 +1234,8 @@ namespace
 	{
 		if (t.t11 != nullptr && t.w == w && t.h == h && t.fmt == fmt)
 			return true;
-		wait_idle();
+		if (t.t11 != nullptr && !wait_idle())
+			return false;
 		release_shared_tex(t);
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
@@ -1255,6 +1255,18 @@ namespace
 			hr = g.dev11->CreateShaderResourceView(t.t11, nullptr, &t.srv);
 		if (next("CreateUnorderedAccessView"))
 			hr = g.dev11->CreateUnorderedAccessView(t.t11, nullptr, &t.uav);
+		if (g.v.on && next("IDXGIVkInteropSurface"))
+		{
+			// Let DXVK track the first transition of the imported image. Its
+			// immediate context submits this before NGX in vk_submit().
+			dxvk_interop::IDXGIVkInteropSurface *surface = nullptr;
+			hr = t.t11->QueryInterface(dxvk_interop::iid_surface, reinterpret_cast<void **>(&surface));
+			if (SUCCEEDED(hr))
+			{
+				g.v.interop->TransitionSurfaceLayout(surface, &vk_color_range, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+				surface->Release();
+			}
+		}
 		if (!g.v.on)
 		{
 			HANDLE handle = nullptr;
@@ -1527,7 +1539,8 @@ namespace
 		sd.Format = readable_format(d.Format);
 		sd.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
 		sd.Texture2D.MipLevels = 1;
-		const bool ok = SUCCEEDED(g.dev11->CreateShaderResourceView(tex, &sd, &v.srv));
+		const bool ok = (d.BindFlags & D3D11_BIND_SHADER_RESOURCE) != 0 && d.SampleDesc.Count == 1 && d.ArraySize == 1 &&
+			SUCCEEDED(g.dev11->CreateShaderResourceView(tex, &sd, &v.srv));
 		tex->Release();
 		if (!ok)
 		{
@@ -1627,10 +1640,12 @@ namespace
 	// Submits `g.list` (recorded and closed) after the D3D11 work up to `after`, returns the value it signals
 	uint64_t submit(uint64_t after)
 	{
-		g.queue->Wait(g.fence12, after);
+		if (FAILED(g.queue->Wait(g.fence12, after)))
+			return 0;
 		ID3D12CommandList *lists[] = { g.list };
 		g.queue->ExecuteCommandLists(1, lists);
-		g.queue->Signal(g.fence12, ++g.fence_value);
+		if (FAILED(g.queue->Signal(g.fence12, ++g.fence_value)))
+			return 0;
 		return g.fence_value;
 	}
 
@@ -1638,6 +1653,8 @@ namespace
 	// shares a command list with the creation
 	bool create_pass(unsigned int i, unsigned int w, unsigned int h, const forge::nr::tuning &t)
 	{
+		if (g.pass[i].handle != nullptr && !wait_idle())
+			return false;
 		release_pass(i);
 		set_ui(g.params, "DLSSNR.Enabled", 1);
 		set_ui(g.params, "DLSSNR.Width", w);
@@ -1665,6 +1682,8 @@ namespace
 			g.slot = (s + 1) % ring;
 			if (!vk_submit(s) || !vk_slot_ready(s, 10000))
 			{
+				if (succeeded(r))
+					g.pending_release = h_new;
 				fail("DLSS NR creation did not finish on the GPU");
 				return false;
 			}
@@ -1683,8 +1702,10 @@ namespace
 			const uint64_t done = submit(g.fence_value);
 			g.alloc_done[s] = done;
 			g.slot = (s + 1) % ring;
-			if (!wait_value(done, 10000))
+			if (done == 0 || !wait_value(done, 10000))
 			{
+				if (succeeded(r))
+					g.pending_release = h_new;
 				fail("DLSS NR creation did not finish on the GPU");
 				return false;
 			}
@@ -1806,8 +1827,8 @@ namespace
 		cb.motion_size[2] = f.motion != nullptr ? 1u : 0u;
 		cb.motion_size[3] = f.depth != nullptr ? 1u : 0u;
 		cb.encoding[0] = clamp(c.paper_white, 0.01f, 4096.0f, 1.0f);
-		cb.encoding[1] = forge::nr::motion_to_uv(f.mv_scale_x, f.render_w);
-		cb.encoding[2] = forge::nr::motion_to_uv(f.mv_scale_y, f.render_h);
+		cb.encoding[1] = forge::nr::motion_to_uv(f.mv_scale_x, f.motion_w);
+		cb.encoding[2] = forge::nr::motion_to_uv(f.mv_scale_y, f.motion_h);
 		cb.modes[0] = f.hdr ? 0u : 1u;
 		cb.modes[1] = static_cast<uint32_t>(c.debug_view < 0 || c.debug_view > 3 ? 0 : c.debug_view);
 		cb.modes[2] = c.apply ? 1u : 0u;
@@ -1839,6 +1860,8 @@ bool forge::nr::run(const frame &in, const config &c)
 		return false;
 	if (g_retry.exchange(false))
 	{
+		if (!wait_idle())
+			return false;
 		AcquireSRWLockExclusive(&g.lock);
 		g.st.failed = false;
 		g.st.reason[0] = 0;
@@ -1858,8 +1881,11 @@ bool forge::nr::run(const frame &in, const config &c)
 	in.ctx->GetDevice(&dev);
 	if (dev == nullptr)
 		return false;
-	if (g.dev11 != nullptr && g.dev11 != dev)
-		detach_d3d11();
+	if (g.dev11 != nullptr && g.dev11 != dev && !detach_d3d11())
+	{
+		dev->Release();
+		return false;
+	}
 	if (!g.v.on && g.dev12 == nullptr && !create_bridge(dev, c.device == 1 ? 1 : 0))
 	{
 		dev->Release();
@@ -1908,20 +1934,19 @@ bool forge::nr::run(const frame &in, const config &c)
 	const std::array<float, 2> jitter = { motion_to_uv(f.jitter_x, f.render_w), motion_to_uv(f.jitter_y, f.render_h) };
 	if (f.guide_w == 0 || f.guide_h == 0)
 		f.depth = nullptr;
-	const auto guide = [&](view_set &views, ID3D11Resource *&resource, unsigned int x, unsigned int y, unsigned int &w, unsigned int &h, const char *name) {
-		if (resource == nullptr) { w = h = 0; return true; }
-		if (!ensure_view(views, resource, name)) return false;
-		if (x >= views->w || y >= views->h) return false;
-		w = (std::min)(w, views->w - x);
-		h = (std::min)(h, views->h - y);
-		return true;
+	// Either guide can be absent. Keep the logical grid for UV conversion and
+	// track its readable footprint separately so a crop also resets history.
+	const auto guide = [](view_set &views, ID3D11Resource *&resource, unsigned int x, unsigned int y,
+		unsigned int w, unsigned int h, const char *name) -> std::array<unsigned int, 4> {
+		if (resource == nullptr || !ensure_view(views, resource, name) || x >= views->w || y >= views->h)
+		{
+			resource = nullptr;
+			return {};
+		}
+		return { x, y, (std::min)(w, views->w - x), (std::min)(h, views->h - y) };
 	};
-	if (!guide(g.depth_in, f.depth, f.depth_x, f.depth_y, f.guide_w, f.guide_h, "depth") ||
-		!guide(g.motion_in, f.motion, f.motion_x, f.motion_y, f.motion_w, f.motion_h, "motion vectors"))
-	{
-		set_reason("DLSS 5 requires readable guides with in-bounds rectangles");
-		return false;
-	}
+	const auto depth_rect = guide(g.depth_in, f.depth, f.depth_x, f.depth_y, f.guide_w, f.guide_h, "depth");
+	const auto motion_rect = guide(g.motion_in, f.motion, f.motion_x, f.motion_y, f.motion_w, f.motion_h, "motion vectors");
 
 	// Working size of the model. A new size applies after it holds for half a second, so a slider drag rebuilds one time.
 	const ULONGLONG now = GetTickCount64();
@@ -1946,14 +1971,20 @@ bool forge::nr::run(const frame &in, const config &c)
 	const bool reduced = ww != f.w || wh != f.h;
 	if (g.feature_w != ww || g.feature_h != wh)
 	{
+		if (g.feature_w != 0 && !wait_idle())
+			return false;
 		release_features();
 		g.feature_w = ww;
 		g.feature_h = wh;
 	}
 
-	// Automask estimate: pass 1 again on the same input, with the other base character value. The difference of the
-	// two outputs marks the model's character mask. It replaces the later passes.
-	const bool estimate = c.show_automask && c.resolve(0).auto_mask;
+	const bool probe_mask = !g.probe_mask.empty();
+	const bool mask_on = c.mask.enabled || probe_mask;
+	const unsigned int blend = c.mask.blend_mode(g.mask_blend_supported);
+	// With a mask and blend 0 the DLL ignores both automask and skin. A preview
+	// would compare identical outputs and silently replace the user's later passes.
+	const tuning first = c.resolve(0);
+	const bool estimate = c.show_automask && first.auto_mask && first.intensity > 0.0f && (!mask_on || blend != 0);
 	const auto want_tuning = [&](unsigned int i) {
 		tuning t = c.resolve(estimate ? 0 : i);
 		if (estimate && i == 1)
@@ -1974,7 +2005,11 @@ bool forge::nr::run(const frame &in, const config &c)
 		if (i >= want)
 		{
 			if (p.handle != nullptr)
+			{
+				if (!wait_idle())
+					return false;
 				release_pass(i);
+			}
 			continue;
 		}
 		const tuning t = want_tuning(i);
@@ -2004,10 +2039,13 @@ bool forge::nr::run(const frame &in, const config &c)
 		++passes;
 	if (passes == 0)
 		return false;
+	// A pending rebuild can leave the second feature on a different network.
+	// Compare only a matched pair, starting both histories on the same frame.
+	if (estimate && passes > 1 && g.pass[0].built.preset != g.pass[1].built.preset)
+		passes = 1;
+	const bool preview = estimate && passes > 1;
 
 	// The control mask: the probe picture when the test hook set one, otherwise painted at the working size
-	const bool probe_mask = !g.probe_mask.empty();
-	const bool mask_on = c.mask.enabled || probe_mask;
 	const unsigned int mw = probe_mask ? g.probe_w : ww, mh = probe_mask ? g.probe_h : wh;
 	const DXGI_FORMAT mf = probe_mask ? g.probe_format : mask_format;
 	const bool show_groups = mask_on && !probe_mask && c.mask.show;
@@ -2022,13 +2060,14 @@ bool forge::nr::run(const frame &in, const config &c)
 		return false;
 	if (!mask_on && g.mask.t11 != nullptr)
 	{
-		wait_idle();
+		if (!wait_idle())
+			return false;
 		release_shared_tex(g.mask);
 	}
 	if (mask_on && !g.mask_logged)
 	{
 		g.mask_logged = true;
-		FORGE_LOG("DLSS NR: control mask %ux%u format %d (%s), blend mode %d", mw, mh, static_cast<int>(mf), probe_mask ? "probe picture" : "painted", c.mask.blend);
+		FORGE_LOG("DLSS NR: control mask %ux%u format %d (%s), blend mode %u", mw, mh, static_cast<int>(mf), probe_mask ? "probe picture" : "painted", blend);
 	}
 	if (!mask_on)
 		g.mask_logged = false;
@@ -2042,15 +2081,15 @@ bool forge::nr::run(const frame &in, const config &c)
 
 	// 1. Game context: the frame, depth and vectors into the shared textures, then the mask from them
 	cb_data cb;
-	fill_cb(cb, f, c, ww, wh, show_groups, estimate && passes > 1);
-	const unsigned int blend = c.mask.blend < 0 || c.mask.blend > 3 ? 0u : static_cast<unsigned int>(c.mask.blend);
+	fill_cb(cb, f, c, ww, wh, show_groups, preview);
 	history_key key;
 	key.source = reinterpret_cast<uintptr_t>(f.source);
 	key.context = reinterpret_cast<uintptr_t>(f.ctx);
 	key.image = { f.x, f.y, f.w, f.h };
-	key.depth = { f.depth_x, f.depth_y, f.guide_w, f.guide_h };
-	key.motion = { f.motion_x, f.motion_y, f.motion_w, f.motion_h };
+	key.depth = depth_rect;
+	key.motion = motion_rect;
 	key.render = { f.render_w, f.render_h };
+	key.motion_low_res = f.motion_low_res;
 	key.motion_jittered = f.motion_jittered;
 	key.motion_scale = { cb.encoding[1], cb.encoding[2] };
 	key.format = static_cast<unsigned int>(typed_uav_format(image_desc.Format));
@@ -2058,7 +2097,7 @@ bool forge::nr::run(const frame &in, const config &c)
 	key.hdr = f.hdr;
 	key.white = f.hdr ? cb.encoding[0] : 1.0f;
 	key.temporal = f.motion != nullptr;
-	key.estimate = estimate;
+	key.estimate = preview;
 	key.mask = mask_on;
 	if (mask_on)
 	{
@@ -2073,7 +2112,11 @@ bool forge::nr::run(const frame &in, const config &c)
 	bool chain_reset = reset_bits != 0;
 	for (unsigned int axis = 0; axis < 2; ++axis)
 	{
-		cb.motion_map[axis] = c.selected_stage() == stage::before_upscaling ? 0.0f : jitter[axis];
+		// Depth follows the raster grid. Output-resolution motion is already
+		// sampled on the stable grid, independent of the MVJittered flag.
+		const bool before = key.position == stage::before_upscaling;
+		cb.motion_map[axis] = before ? 0.0f : jitter[axis];
+		cb.motion_offset[axis] = f.motion_low_res ? cb.motion_map[axis] : (before ? -jitter[axis] : 0.0f);
 		if (!chain_reset)
 			cb.motion_map[axis + 2] = motion_jitter_offset(c.selected_stage(), f.motion_jittered, jitter[axis], g.history_jitter[axis]);
 	}
@@ -2118,7 +2161,12 @@ bool forge::nr::run(const frame &in, const config &c)
 	if (ctx4 != nullptr)
 	{
 		packed = ++g.fence_value;
-		ctx4->Signal(g.fence11, packed);
+		if (FAILED(ctx4->Signal(g.fence11, packed)))
+		{
+			ctx4->Release();
+			fail("D3D11 could not signal the packed frame");
+			return false;
+		}
 	}
 
 	// 2. The model passes in one submission. Each pass reads the output of the pass before it.
@@ -2163,7 +2211,13 @@ bool forge::nr::run(const frame &in, const config &c)
 			g.v.timestamp(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g.v.queries, 2 * s);
 		}
 		vk_memory_barrier(cmd);
-		forge::nr::sliders::set_values(c.sliders);
+		// NGX sees no parameter change when we update the network in place.
+		// Start fresh on the exact submission that uses the new weights.
+		if (forge::nr::sliders::apply(cmd, c.sliders))
+		{
+			chain_reset = true;
+			reset_bits |= 32u;
+		}
 		for (unsigned int i = 0; i < passes; ++i)
 		{
 			const unsigned int out = i & 1;
@@ -2244,6 +2298,12 @@ bool forge::nr::run(const frame &in, const config &c)
 			barrier(g.model[1].t12, model_state[1], common);
 		g.list->Close();
 		evaluated = submit(packed);
+		if (evaluated == 0)
+		{
+			ctx4->Release();
+			fail("D3D12 could not synchronize the model submission");
+			return false;
+		}
 		g.alloc_done[s] = evaluated;
 		g.query_done[s] = have_queries ? evaluated : 0;
 		g.slot = (s + 1) % ring;
@@ -2253,8 +2313,13 @@ bool forge::nr::run(const frame &in, const config &c)
 	// 3. Game context: (D3D12) waits for the model on the GPU, then composes the final answer into the DLSS output
 	if (ctx4 != nullptr)
 	{
-		ctx4->Wait(g.fence11, evaluated);
+		const HRESULT waited = ctx4->Wait(g.fence11, evaluated);
 		ctx4->Release();
+		if (FAILED(waited))
+		{
+			fail("D3D11 could not wait for the model output");
+			return false;
+		}
 	}
 	if (logging && ran > 0)
 		probe(row_chain, g.proxy.srv, ww, wh, g.model[final_out].srv, ww, wh, true, false);
@@ -2449,8 +2514,8 @@ void forge::nr::release()
 	g.history_valid = false;
 	if (g.dev12 == nullptr && g.dev11 == nullptr && !g.v.on)
 		return;
-	release_features();
-	release_textures();
+	if (!release_resources())
+		return;
 	AcquireSRWLockExclusive(&g.lock);
 	g.st.active = false;
 	g.st.passes = 0;
@@ -2464,7 +2529,8 @@ void forge::nr::detach()
 	g.history_valid = false;
 	if (g.dev11 == nullptr)
 		return;
-	detach_d3d11();
+	if (!detach_d3d11())
+		return;
 	AcquireSRWLockExclusive(&g.lock);
 	g.st.active = false;
 	g.st.passes = 0;

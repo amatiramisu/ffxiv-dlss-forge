@@ -6,9 +6,9 @@ cbuffer params : register(b0)
 	uint4 g_sizes;        // depth width, height, model width, height
 	uint4 g_motion_size;  // motion width, height, motion present, depth present
 	float4 g_encoding;   // HDR white, motion-to-UV x, y, 0
-	float4 g_motion_map; // guide sample offset UV, motion jitter correction UV
+	float4 g_motion_map; // depth sample offset UV, motion jitter correction UV
 	uint4 g_modes;        // 0 HDR or 1 stored SDR, debug view, apply, compare
-	float4 g_compare;     // split, swap, 0, 0
+	float4 g_compare;     // split, swap, motion sample offset UV
 	float4 g_mask_env;    // environment structure, tone, show groups, show estimate
 	float4 g_mask_near;   // near structure, tone, enabled, log2 end distance
 	float4 g_mask_far;    // far structure, tone, enabled, log2 start distance
@@ -88,20 +88,27 @@ void pack_color(uint3 id : SV_DispatchThreadID)
 #endif
 
 #if defined(PACK_GUIDES)
-// Depth and vectors at the model's working size, both from the guide texel under the same sample position
+// Lookup positions follow each guide's logical grid. A cropped texture can
+// shorten the readable rectangle without changing the UV-to-texel scale.
 [numthreads(8, 8, 1)]
 void pack_guides(uint3 id : SV_DispatchThreadID)
 {
 	if (any(id.xy >= g_sizes.zw)) return;
-	float2 uv = (float2(id.xy) + 0.5) / float2(g_sizes.zw) + g_motion_map.xy;
+	float2 uv = (float2(id.xy) + 0.5) / float2(g_sizes.zw);
 	if (g_motion_size.w != 0)
 	{
-		int2 at = clamp(int2(floor(uv * float2(g_sizes.xy))), int2(0, 0), int2(g_sizes.xy) - 1);
+		uint w, h;
+		g_depth.GetDimensions(w, h);
+		int2 limit = int2(min(g_sizes.xy, uint2(w, h) - g_guides.xy)) - 1;
+		int2 at = clamp(int2(floor((uv + g_motion_map.xy) * float2(g_sizes.xy))), int2(0, 0), limit);
 		o_depth[id.xy] = g_depth.Load(int3(int2(g_guides.xy) + at, 0));
 	}
 	if (g_motion_size.z != 0)
 	{
-		int2 at = clamp(int2(floor(uv * float2(g_motion_size.xy))), int2(0, 0), int2(g_motion_size.xy) - 1);
+		uint w, h;
+		g_motion.GetDimensions(w, h);
+		int2 limit = int2(min(g_motion_size.xy, uint2(w, h) - g_guides.zw)) - 1;
+		int2 at = clamp(int2(floor((uv + g_compare.zw) * float2(g_motion_size.xy))), int2(0, 0), limit);
 		float2 mv = g_motion.Load(int3(int2(g_guides.zw) + at, 0)) * g_encoding.yz + g_motion_map.zw;
 		o_motion[id.xy] = Finite(mv.x) && Finite(mv.y) ? mv : float2(0.0, 0.0);
 	}
