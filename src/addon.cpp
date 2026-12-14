@@ -20,7 +20,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <ctime>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -1097,14 +1096,12 @@ namespace
 	}
 
 	bool check_updates = true;
-	int64_t last_update_check = 0;
-	forge::updates::release latest;
+	forge::updates::session update;
 
 	void draw_version()
 	{
 		ImGui::TextDisabled("DLSS Forge %s", forge::updates::installed);
-		if (!check_updates)
-			return;
+		const auto &latest = update.latest;
 		if (forge::updates::newer(latest.tag))
 		{
 			char label[64];
@@ -1112,23 +1109,35 @@ namespace
 			ImGui::SameLine();
 			ImGui::TextLinkOpenURL(label, forge::updates::releases);
 		}
-
-		const int64_t now = std::time(nullptr);
-		if (forge::updates::due(now, last_update_check) && forge::updates::start())
-		{
-			last_update_check = now;
-			reshade::set_config_value(nullptr, section, "LastUpdateCheck", now);
-		}
 	}
 
-	// Collect the result even if the user closed the window while the request was in flight.
-	void poll_updates()
+	void draw_update_controls()
 	{
-		forge::updates::release result;
-		if (forge::updates::poll(result) && check_updates && result.tag[0])
+		using phase = forge::updates::session::phase;
+		if (ImGui::Checkbox("Check for updates at startup", &check_updates))
+			reshade::set_config_value(nullptr, section, "CheckForUpdates", check_updates);
+		ImGui::SetItemTooltip("Check GitHub once when the game starts.");
+		ImGui::BeginDisabled(update.status == phase::checking);
+		if (ImGui::Button("Check now"))
+			update.check();
+		ImGui::EndDisabled();
+		if (update.status == phase::checking)
 		{
-			latest = result;
-			reshade::set_config_value(nullptr, section, "LatestRelease", static_cast<const char *>(latest.tag));
+			ImGui::SameLine();
+			ImGui::TextDisabled("Checking...");
+		}
+		else if (update.status == phase::failed)
+		{
+			ImGui::SameLine();
+			ImGui::TextUnformatted("Update check failed.");
+		}
+		else if (update.status == phase::complete)
+		{
+			ImGui::SameLine();
+			if (forge::updates::newer(update.latest.tag))
+				ImGui::TextLinkOpenURL(update.latest.tag, forge::updates::releases);
+			else
+				ImGui::TextUnformatted("Up to date");
 		}
 	}
 
@@ -1234,9 +1243,7 @@ namespace
 
 		if (ImGui::TreeNode("Diagnostics"))
 		{
-			if (ImGui::Checkbox("Check for updates", &check_updates))
-				reshade::set_config_value(nullptr, section, "CheckForUpdates", check_updates);
-			ImGui::SetItemTooltip("Check GitHub for a stable Forge release once a day when this window is open.");
+			draw_update_controls();
 			const auto ds = forge::desktop::get();
 			if (ds.attached)
 			{
@@ -1408,9 +1415,6 @@ namespace
 		FORGE_LOG("FFXIV DLSS Forge %s (built " __DATE__ " " __TIME__ ")", forge::updates::installed);
 		control_paths(module);
 		check_updates = read_int("CheckForUpdates", 1) != 0;
-		reshade::get_config_value(nullptr, section, "LastUpdateCheck", last_update_check);
-		size_t size = sizeof(latest.tag) - 1;
-		reshade::get_config_value(nullptr, section, "LatestRelease", latest.tag, &size);
 
 		forge::ngx_hook::claim_indicator();
 		load_settings();
@@ -1962,7 +1966,7 @@ namespace
 		if (!g_present_last)
 			register_behind_addons(); // a runtime that started before Forge loaded
 		poll_control(runtime);
-		poll_updates();
+		update.present(check_updates);
 		forge::motion::present(runtime);
 		auto *swapchain = reinterpret_cast<IDXGISwapChain *>(runtime->get_native());
 		ID3D11Texture2D *back_buffer = nullptr;

@@ -7,7 +7,7 @@ A ReShade add-on for FFXIV's DLSS(5) specifically for Linux: DLAA, render resolu
 Download the zip from [Releases](https://github.com/amatiramisu/ffxiv-dlss-forge/releases) and extract `ffxiv-dlss-forge.addon64` next to `ffxiv_dx11.exe`. 
 Select NVIDIA DLSS in the game's Graphics Settings. Use the ReShade Overlay for the Forge.
 
-Opening DLSS Forge checks GitHub for a stable release at most once every 24 hours. Click the version notice to open the release page. To turn this off, clear **Check for updates** under **Diagnostics** or set CheckForUpdates=0 in the FFXIV_DLSS_FORGE section of ReShade.ini before launching the game.
+Forge checks GitHub once per game launch for a newer stable release. Click the version notice to open the release page. Under **Diagnostics**, use **Check now** to check again at any time, even with **Check for updates at startup** disabled. To disable automatic checks before launching the game, set CheckForUpdates=0 in the FFXIV_DLSS_FORGE section of ReShade.ini.
 
 DLSS 5 needs `nvngx_dlssnr.dll` next to `ffxiv_dx11.exe`.
 DSR / DL-DSR desktop resolutions on Linux require [proton-wineland-ffxiv](https://github.com/amatiramisu/proton-wineland-ffxiv) (use the release zip unless building from source).
@@ -27,7 +27,7 @@ Could be helpful if this ever get found. Could not. Don't care.
 
 The build needs zig. `build.sh` writes the add-on to `build/`. `build_shaders.sh` regenerates `src/nr_shaders.h` with Microsoft's `d3dcompiler_47.dll` under Proton.
 
-The overlay, update checker and Windows file metadata use the source version (v1.3.4) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.3.4 ./build.sh`.
+The overlay, update checker and Windows file metadata use the source version (v1.3.5) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.3.5 ./build.sh`.
 
 ## License
 

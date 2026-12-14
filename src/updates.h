@@ -2,7 +2,6 @@
 
 #include <array>
 #include <charconv>
-#include <cstdint>
 #include <string_view>
 
 namespace forge::updates
@@ -32,12 +31,38 @@ namespace forge::updates
 		return parse(installed, current) && parse(tag, available) && available > current;
 	}
 
-	inline bool due(int64_t now, int64_t last)
-	{
-		return now > 0 && (last <= 0 || last > now || now - last >= 86400);
-	}
-
 	struct release { char tag[36] = {}; };
 	bool start();
 	bool poll(release &result);
+
+	// Owned by the present thread for the lifetime of the game.
+	struct session
+	{
+		enum class phase { startup, idle, checking, complete, failed };
+		phase status = phase::startup;
+		release latest;
+
+		void check()
+		{
+			if (status != phase::checking)
+				status = start() ? phase::checking : phase::failed;
+		}
+
+		void present(bool automatic)
+		{
+			if (status == phase::startup)
+			{
+				status = phase::idle;
+				if (automatic)
+					check();
+			}
+			release result;
+			if (status == phase::checking && poll(result))
+			{
+				status = result.tag[0] ? phase::complete : phase::failed;
+				if (result.tag[0])
+					latest = result;
+			}
+		}
+	};
 }
