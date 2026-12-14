@@ -121,12 +121,19 @@ namespace forge::nr
 		bool show_automask = false; // estimate of the model's own character mask: a second model pass with the base character at 0 or 1
 		masking mask;
 
+		float eye_intensity = 1.0f; // fraction of the final model result on visible eyes
+		bool show_eyes = false;   // session-only preview of visible eye material
 		bool apply = true;        // false keeps the model running and shows the clean frame
 		int compare = 0;          // 0 off, 1 side by side, 2 wipe
 		float split = 0.5f;
 		bool swap = false;
 		int debug_view = 0;       // 0 off, 1 model input, 2 model output, 3 difference x20
 		bool frame_log = false;   // per-frame values in the add-on's log, for this session
+
+		bool needs_eye_mask() const
+		{
+			return show_eyes || eye_intensity < 1.0f;
+		}
 
 		static profile default_profile(unsigned int i)
 		{

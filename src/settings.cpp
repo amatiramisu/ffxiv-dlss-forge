@@ -7,6 +7,7 @@ namespace
 {
 	SRWLOCK s_lock = SRWLOCK_INIT;
 	forge::settings s_settings;
+	std::atomic<bool> s_eye_tracking { false };
 	std::atomic<uint64_t> s_generation { 1 };
 }
 
@@ -39,9 +40,15 @@ void forge::set_settings(const settings &s)
 		o.preset != n.preset ||
 		o.exposure != n.exposure;
 	s_settings = n;
+	s_eye_tracking.store(n.enabled && n.nr.enabled && n.nr.needs_eye_mask(), std::memory_order_relaxed);
 	if (recreate)
 		s_generation.fetch_add(1, std::memory_order_release);
 	ReleaseSRWLockExclusive(&s_lock);
+}
+
+bool forge::eye_tracking_enabled()
+{
+	return s_eye_tracking.load(std::memory_order_relaxed);
 }
 
 uint64_t forge::feature_generation()

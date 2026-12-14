@@ -8,7 +8,7 @@ version=${FORGE_VERSION:-}
 if [[ -z "$version" ]]; then
 	# An untagged release build or source archive may be ahead of the local tags.
 	tag=$(git describe --tags --match 'v[0-9]*' --abbrev=0 2>/dev/null || true)
-	version=$(printf '%s\n' v1.3.5 "$tag" | sort -V | tail -n 1)
+	version=$(printf '%s\n' v1.3.6 "$tag" | sort -V | tail -n 1)
 fi
 if [[ ! "$version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 	echo "Expected FORGE_VERSION in vX.Y.Z format" >&2

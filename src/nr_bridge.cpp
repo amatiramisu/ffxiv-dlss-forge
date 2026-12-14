@@ -342,7 +342,7 @@ namespace
 		bool frame_log = false;
 		LARGE_INTEGER log_start = {};
 		ID3D11Buffer *cb = nullptr;
-		view_set depth_in, motion_in;
+		view_set depth_in, motion_in, eye_in;
 		bool shader_failed = false;
 
 		vk_backend v;
@@ -352,6 +352,13 @@ namespace
 	char g_last_network[64] = {};
 	std::atomic<bool> g_retry { false };
 	std::atomic<uint64_t> g_present { 0 };
+
+	// A later iris draw supersedes the last buffer, including when the game
+	// gets ahead of Present. Never apply the next frame's mask to this one.
+	SRWLOCK eye_lock = SRWLOCK_INIT;
+	ID3D11Resource *eye_normal = nullptr;
+	forge::nr::eye_layout eye_channel = forge::nr::eye_layout::none;
+	uint64_t eye_serial = 0;
 
 	struct present_capture
 	{
@@ -736,6 +743,7 @@ namespace
 		g.keep_format = DXGI_FORMAT_UNKNOWN;
 		g.depth_in.release();
 		g.motion_in.release();
+		g.eye_in.release();
 		return true;
 	}
 
@@ -1557,6 +1565,55 @@ namespace
 		return true;
 	}
 
+	ID3D11ShaderResourceView *eye_view(const forge::nr::frame &f, const forge::nr::config &c, bool finite_jitter,
+		cb_data &cb, const char *&issue)
+	{
+		if (!c.needs_eye_mask())
+		{
+			if (g.eye_in.current)
+			{
+				g.eye_in.release();
+				forge::nr::clear_eye_targets();
+			}
+			return nullptr;
+		}
+		if (!c.apply || c.debug_view) return nullptr;
+		if (!finite_jitter || !f.serial || !f.guide_w || !f.guide_h)
+		{
+			issue = "missing frame or render dimensions";
+			return nullptr;
+		}
+
+		AcquireSRWLockShared(&eye_lock);
+		const auto layout = eye_channel;
+		const auto serial = eye_serial;
+		auto *normal = serial == f.serial ? eye_normal : nullptr;
+		if (normal) normal->AddRef();
+		ReleaseSRWLockShared(&eye_lock);
+		if (!normal)
+		{
+			issue = !serial ? "waiting for an iris draw" : serial > f.serial ? "newer frame already drawn" :
+				serial < f.serial ? "no iris draw this frame" : "iris render target unavailable";
+			return nullptr;
+		}
+		const bool readable = ensure_view(g.eye_in, normal, "eye material");
+		normal->Release();
+		if (!readable)
+		{
+			issue = "iris render target unreadable";
+			return nullptr;
+		}
+		if (f.depth_x >= g.eye_in->w || f.depth_y >= g.eye_in->h ||
+			f.guide_w > g.eye_in->w - f.depth_x || f.guide_h > g.eye_in->h - f.depth_y)
+		{
+			issue = "iris target smaller than the render area";
+			return nullptr;
+		}
+		cb.mask_depth[2] = c.show_eyes ? 2.0f : 1.0f - c.eye_intensity;
+		cb.mask_depth[3] = layout == forge::nr::eye_layout::target1_red ? 1.0f : 0.0f;
+		return g.eye_in->srv;
+	}
+
 	struct cs_state
 	{
 		ID3D11DeviceContext1 *context = nullptr;
@@ -1852,6 +1909,47 @@ namespace
 	}
 }
 
+void forge::nr::note_eye_draw(ID3D11DeviceContext *ctx, eye_layout layout, uint64_t serial)
+{
+	if (!ctx || layout == eye_layout::none) return;
+	const unsigned slot = layout == eye_layout::target1_red ? 1 : 0;
+	ID3D11RenderTargetView *targets[2] = {};
+	ctx->OMGetRenderTargets(slot + 1, targets, nullptr);
+	ID3D11Resource *resource = nullptr;
+	D3D11_RENDER_TARGET_VIEW_DESC desc = {};
+	if (targets[slot])
+	{
+		targets[slot]->GetDesc(&desc);
+		if (desc.ViewDimension == D3D11_RTV_DIMENSION_TEXTURE2D && desc.Texture2D.MipSlice == 0)
+			targets[slot]->GetResource(&resource);
+	}
+	for (auto *target : targets) safe_release(target);
+	AcquireSRWLockExclusive(&eye_lock);
+	const bool changed = eye_normal != resource || eye_channel != layout;
+	std::swap(eye_normal, resource);
+	eye_channel = layout;
+	eye_serial = serial;
+	ReleaseSRWLockExclusive(&eye_lock);
+	safe_release(resource);
+	if (changed)
+	{
+		static std::atomic<unsigned> logs { 0 };
+		if (logs.fetch_add(1) < 12)
+			FORGE_LOG("Iris draw: target %u.%s format %d view %d, evaluation %llu", slot, slot ? "r" : "a",
+				static_cast<int>(desc.Format), static_cast<int>(desc.ViewDimension), static_cast<unsigned long long>(serial));
+	}
+}
+
+void forge::nr::clear_eye_targets()
+{
+	AcquireSRWLockExclusive(&eye_lock);
+	auto *old = std::exchange(eye_normal, nullptr);
+	eye_serial = 0;
+	eye_channel = eye_layout::none;
+	ReleaseSRWLockExclusive(&eye_lock);
+	safe_release(old);
+}
+
 bool forge::nr::run(const frame &in, const config &c)
 {
 	const bool previous_valid = g.history_valid;
@@ -2120,6 +2218,20 @@ bool forge::nr::run(const frame &in, const config &c)
 		if (!chain_reset)
 			cb.motion_map[axis + 2] = motion_jitter_offset(c.selected_stage(), f.motion_jittered, jitter[axis], g.history_jitter[axis]);
 	}
+	const char *eye_issue = nullptr;
+	ID3D11ShaderResourceView *eyes = eye_view(f, c, finite_jitter, cb, eye_issue);
+	if (c.needs_eye_mask() && c.apply && !c.debug_view)
+	{
+		static const char *previous = nullptr;
+		static unsigned logs = 0;
+		const char *state = eye_issue ? eye_issue : "material bound";
+		if (state != previous && logs < 20)
+		{
+			FORGE_LOG("Eye preservation: %s, evaluation %llu", state, static_cast<unsigned long long>(f.serial));
+			previous = state;
+			++logs;
+		}
+	}
 	cs_state saved;
 	if (!saved.save(f.ctx))
 	{
@@ -2331,7 +2443,7 @@ bool forge::nr::run(const frame &in, const config &c)
 			f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
 		}
 		ID3D11ShaderResourceView *views[] = { g.keep_srv, g.model[final_out].srv, g.proxy.srv,
-			show_groups ? g.groups_srv : nullptr, estimate && ran > 1 ? g.model[1].srv : nullptr };
+			show_groups ? g.groups_srv : nullptr, estimate && ran > 1 ? g.model[1].srv : nullptr, eyes };
 		const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(f.w), static_cast<float>(f.h), 0.0f, 1.0f };
 		f.ctx->OMSetRenderTargets(1, &g.output_rtv, nullptr);
 		f.ctx->RSSetState(g.rasterizer);
@@ -2340,11 +2452,11 @@ bool forge::nr::run(const frame &in, const config &c)
 		f.ctx->VSSetShader(g.output_vs, nullptr, 0);
 		f.ctx->PSSetShader(g.resolve_ps, nullptr, 0);
 		f.ctx->PSSetConstantBuffers(0, 1, &g.cb);
-		f.ctx->PSSetShaderResources(0, 5, views);
+		f.ctx->PSSetShaderResources(0, ARRAYSIZE(views), views);
 		f.ctx->Draw(3, 0);
 		f.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-		ID3D11ShaderResourceView *empty[5] = {};
-		f.ctx->PSSetShaderResources(0, 5, empty);
+		ID3D11ShaderResourceView *empty[ARRAYSIZE(views)] = {};
+		f.ctx->PSSetShaderResources(0, ARRAYSIZE(empty), empty);
 		f.ctx->CopySubresourceRegion(f.image, 0, f.x, f.y, 0, g.output, 0, nullptr);
 	}
 	if (logging && ran > 0)
@@ -2390,6 +2502,7 @@ bool forge::nr::run(const frame &in, const config &c)
 	g.st.hdr = f.hdr;
 	g.st.position = c.selected_stage();
 	g.st.temporal = f.motion != nullptr;
+	g.st.eye_issue = eye_issue;
 	g.st.reset_bits = reset_bits;
 	g.st.mask = mask_on;
 	g.st.sync_ms = g.v.on ? g.v.sync_ms : -1.0;
@@ -2510,6 +2623,7 @@ void forge::nr::end_frame()
 
 void forge::nr::release()
 {
+	clear_eye_targets();
 	release_captures();
 	g.history_valid = false;
 	if (g.dev12 == nullptr && g.dev11 == nullptr && !g.v.on)
@@ -2525,6 +2639,7 @@ void forge::nr::release()
 
 void forge::nr::detach()
 {
+	clear_eye_targets();
 	release_captures();
 	g.history_valid = false;
 	if (g.dev11 == nullptr)

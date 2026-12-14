@@ -27,7 +27,7 @@ Could be helpful if this ever get found. Could not. Don't care.
 
 The build needs zig. `build.sh` writes the add-on to `build/`. `build_shaders.sh` regenerates `src/nr_shaders.h` with Microsoft's `d3dcompiler_47.dll` under Proton.
 
-The overlay, update checker and Windows file metadata use the source version (v1.3.5) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.3.5 ./build.sh`.
+The overlay, update checker and Windows file metadata use the source version (v1.3.6) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.3.6 ./build.sh`.
 
 ## License
 

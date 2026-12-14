@@ -2,6 +2,7 @@
 
 #include "ngx_abi.h"
 #include "nr_config.h"
+#include "nr_eyes.h"
 #include <d3d11.h>
 #include <cstdint>
 
@@ -58,6 +59,7 @@ namespace forge::nr
 		bool hdr = false;
 		stage position = stage::after_upscaling;
 		bool temporal = false;
+		const char *eye_issue = nullptr;
 		unsigned int reset_bits = 0;
 		bool mask = false;       // the last frame handed the model a control mask
 		unsigned int passes = 0; // passes that ran last frame
@@ -68,6 +70,10 @@ namespace forge::nr
 		double sync_ms = -1.0; // Vulkan: CPU time of the per-frame DXVK flush in front of the model
 		ngx::Result last_result = ngx::result_success;
 	};
+
+	// Record the target of an actual iris draw for the next DLSS evaluation.
+	void note_eye_draw(ID3D11DeviceContext *ctx, eye_layout layout, uint64_t serial);
+	void clear_eye_targets();
 
 	// The NGX hook serializes evaluate, present and resource lifetime calls.
 	bool run(const frame &f, const config &c);

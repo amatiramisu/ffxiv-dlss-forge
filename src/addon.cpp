@@ -22,6 +22,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 extern "C" __declspec(dllexport) const char *NAME = "FFXIV DLSS Forge";
@@ -139,6 +140,7 @@ namespace
 		b.intensity = clamp_f(read_float("NRIntensity", b.intensity), 0.0f, 1.0f);
 		b.structure = clamp_f(read_float("NRStructure", b.structure), 0.0f, 1.0f);
 		b.tone = clamp_f(read_float("NRTone", b.tone), 0.0f, 1.0f);
+		c.eye_intensity = clamp_f(read_float("NREyeIntensity", c.eye_intensity), 0.0f, 1.0f);
 		b.skin = clamp_f(read_float("NRCharacterStructure", b.skin), -1.0f, 1.0f);
 		b.auto_mask = read_int("NRAutoMask", b.auto_mask);
 		for (unsigned int i = 1; i < forge::nr::max_passes; ++i)
@@ -196,6 +198,7 @@ namespace
 		write_float("NRIntensity", b.intensity);
 		write_float("NRStructure", b.structure);
 		write_float("NRTone", b.tone);
+		write_float("NREyeIntensity", c.eye_intensity);
 		write_float("NRCharacterStructure", b.skin);
 		reshade::set_config_value(nullptr, section, "NRAutoMask", b.auto_mask);
 		for (unsigned int i = 1; i < forge::nr::max_passes; ++i)
@@ -477,7 +480,7 @@ namespace
 	}
 
 	// The controls of one pass, the same for every pass
-	void draw_pass(forge::nr::config &c, unsigned int i, bool mask_blend_supported, bool &changed)
+	void draw_pass(forge::nr::config &c, unsigned int i, bool mask_blend_supported, const forge::nr::status &st, bool &changed)
 	{
 		const forge::nr::tuning now = c.resolve(i);
 		forge::nr::tuning inh = i == 0 ? now : c.resolve(0);
@@ -489,6 +492,8 @@ namespace
 		changed |= value_slider("Intensity", p.intensity, inh.intensity, 0.0f, 1.0f);
 		changed |= value_slider("Structure Intensity", p.structure, inh.structure, 0.0f, 1.0f);
 		changed |= value_slider("Tone Intensity", p.tone, inh.tone, 0.0f, 1.0f);
+		changed |= value_slider("Eye Intensity", c.eye_intensity, 1.0f, 0.0f, 1.0f);
+		ImGui::SetItemTooltip("Applies after all passes. 0.00 keeps the original eyes. 1.00 uses the full DLSS 5 result.");
 
 		nr_heading("Model Automask");
 		const bool mask_only = c.mask.enabled && c.mask.blend_mode(mask_blend_supported) == 0;
@@ -510,13 +515,31 @@ namespace
 		{
 			ImGui::SameLine();
 			ImGui::BeginDisabled(!now.auto_mask || now.intensity == 0.0f);
-			changed |= ImGui::Checkbox("Show Mask", &c.show_automask);
+			if (ImGui::Checkbox("Show Mask", &c.show_automask))
+			{
+				if (c.show_automask) c.show_eyes = false;
+				changed = true;
+			}
 			ImGui::SetItemTooltip("Estimates character influence in red at the current intensity and mask settings. Pauses later passes.");
 			ImGui::EndDisabled();
 		}
-		ImGui::BeginDisabled(!now.auto_mask);
-		changed |= character_control(p.skin, inh.skin, now.structure);
 		ImGui::EndDisabled();
+		ImGui::SameLine();
+		if (ImGui::Checkbox("Show eye mask", &c.show_eyes))
+		{
+			if (c.show_eyes) c.show_automask = false;
+			changed = true;
+		}
+		ImGui::SetItemTooltip("Pink marks the visible eye surface at any eye intensity.");
+		if (c.needs_eye_mask())
+		{
+			if (!c.apply || c.debug_view != 0)
+				ImGui::TextDisabled("Enable Apply model and turn off Debug view to see the eye effect.");
+			else if (c.enabled && st.active && st.eye_issue)
+				ImGui::TextDisabled("Eyes: %s", st.eye_issue);
+		}
+		ImGui::BeginDisabled(mask_only || !now.auto_mask);
+		changed |= character_control(p.skin, inh.skin, now.structure);
 		ImGui::EndDisabled();
 
 		nr_heading("Models");
@@ -722,7 +745,7 @@ namespace
 				if (ImGui::BeginTabItem(name))
 				{
 					ImGui::PushID(static_cast<int>(i));
-					draw_pass(c, i, mask_blend_supported, changed);
+					draw_pass(c, i, mask_blend_supported, st, changed);
 					ImGui::PopID();
 					ImGui::EndTabItem();
 				}
@@ -1556,6 +1579,21 @@ namespace
 	// thread, the render target holds the finished scene with REST's pre-UI effects. The model processes it there, and
 	// the game then draws its UI over the result. Frames without a UI draw keep the Present stage in the present callback.
 	std::atomic<reshade::api::command_list *> g_immediate { nullptr }; // the game's immediate context (ReShade's command list)
+	using forge::nr::eye_layout;
+	SRWLOCK g_iris_lock = SRWLOCK_INIT;
+	std::unordered_map<uint64_t, eye_layout> g_iris_shaders;
+	std::atomic<eye_layout> g_imm_iris { eye_layout::none };
+
+	eye_layout iris_layout(uint64_t handle)
+	{
+		if (!handle || !forge::eye_tracking_enabled()) return eye_layout::none;
+		AcquireSRWLockShared(&g_iris_lock);
+		const auto it = g_iris_shaders.find(handle);
+		const auto layout = it == g_iris_shaders.end() ? eye_layout::none : it->second;
+		ReleaseSRWLockShared(&g_iris_lock);
+		return layout;
+	}
+
 	std::atomic<bool> g_imm_ui { false };           // a UI pixel shader is bound on the immediate context
 	std::atomic<bool> g_before_ui_armed { false };  // the Present stage is selected
 	std::atomic<bool> g_scrgb { false };            // the swapchain's colour space is scRGB
@@ -1622,9 +1660,18 @@ namespace
 			return;
 		const bool armed = g_before_ui_armed.load(std::memory_order_relaxed);
 		if (cmd_list == g_immediate.load(std::memory_order_relaxed))
+		{
 			g_imm_ui.store(armed && is_ui_shader(pipeline.handle), std::memory_order_relaxed);
+			g_imm_iris.store(iris_layout(pipeline.handle), std::memory_order_relaxed);
+		}
 		else if (armed && is_ui_shader(pipeline.handle))
 			g_deferred_ui_binds.fetch_add(1, std::memory_order_relaxed);
+		else if (iris_layout(pipeline.handle) != eye_layout::none)
+		{
+			static std::atomic<bool> reported { false };
+			if (!reported.exchange(true))
+				FORGE_LOG("Iris shader bound on a deferred context, render targets cannot be queried there");
+		}
 	}
 
 	void on_bind_render_targets(reshade::api::command_list *cmd_list, uint32_t count, const reshade::api::resource_view *rtvs, reshade::api::resource_view)
@@ -1657,8 +1704,15 @@ namespace
 		return false;
 	}
 
-	void before_ui(reshade::api::command_list *cmd_list)
+	void before_draw(reshade::api::command_list *cmd_list)
 	{
+		const auto iris = g_imm_iris.load(std::memory_order_relaxed);
+		if (iris != eye_layout::none && cmd_list == g_immediate.load(std::memory_order_relaxed))
+		{
+			auto *ctx = reinterpret_cast<ID3D11DeviceContext *>(cmd_list->get_native());
+			forge::nr::note_eye_draw(ctx, iris, forge::ngx_hook::evaluation_serial() + 1);
+			return;
+		}
 		if (!g_imm_ui.load(std::memory_order_relaxed) || cmd_list != g_immediate.load(std::memory_order_relaxed) ||
 			!g_before_ui_armed.load(std::memory_order_relaxed))
 			return;
@@ -1706,20 +1760,20 @@ namespace
 	// After REST's draw callbacks (registered behind them like the present callback), so REST's pre-UI effects come first
 	bool on_draw(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, uint32_t)
 	{
-		before_ui(cmd_list);
+		before_draw(cmd_list);
 		return false;
 	}
 
 	bool on_draw_indexed(reshade::api::command_list *cmd_list, uint32_t, uint32_t, uint32_t, int32_t, uint32_t)
 	{
-		before_ui(cmd_list);
+		before_draw(cmd_list);
 		return false;
 	}
 
 	bool on_draw_indirect(reshade::api::command_list *cmd_list, reshade::api::indirect_command type, reshade::api::resource, uint64_t, uint32_t, uint32_t)
 	{
 		if (type != reshade::api::indirect_command::dispatch)
-			before_ui(cmd_list);
+			before_draw(cmd_list);
 		return false;
 	}
 
@@ -1898,6 +1952,20 @@ namespace
 			if (key == "seq") seq = value;
 			else if (key == "restore") { if (v != 0) { s = g_control.original; effects = g_control.effects ? 1 : 0; } }
 			else if (key == "dlss5") s.nr.enabled = v != 0;
+			else if (key == "show_eyes")
+			{
+				s.nr.show_eyes = v != 0;
+				if (s.nr.show_eyes) s.nr.show_automask = false;
+			}
+			else if (key == "eye_intensity")
+			{
+				char *end = nullptr;
+				const float f = std::strtof(value.c_str(), &end);
+				if (end != value.c_str() && *end == '\0' && f >= 0.0f && f <= 1.0f)
+					s.nr.eye_intensity = f;
+				else
+					issues += " eye_intensity";
+			}
 			else if (key == "reset_dlss5") { if (v != 0) { const bool on = s.nr.enabled; s.nr.reset_defaults(); s.nr.enabled = on; } }
 			else if (key == "stage" && (value == "before" || value == "after" || value == "present"))
 				s.nr.position = value == "before" ? forge::nr::stage::before_upscaling : value == "present" ? forge::nr::stage::present : forge::nr::stage::after_upscaling;
@@ -2018,6 +2086,16 @@ namespace
 				if (desc->code == nullptr || desc->code_size == 0)
 					continue;
 				const uint32_t crc = crc32(desc->code, desc->code_size);
+				const auto iris = forge::nr::iris_shader(desc->code, desc->code_size);
+				if (iris != eye_layout::none)
+				{
+					AcquireSRWLockExclusive(&g_iris_lock);
+					g_iris_shaders[pipeline.handle] = iris;
+					ReleaseSRWLockExclusive(&g_iris_lock);
+					static std::atomic<unsigned> logged { 0 };
+					if (logged.fetch_add(1) < 8)
+						FORGE_LOG("Iris pixel shader %u found (%s)", crc, iris == eye_layout::target0_alpha ? "0.a" : "1.r");
+				}
 				for (const uint32_t ui : ui_shader_crcs)
 					if (crc == ui)
 					{
@@ -2046,6 +2124,9 @@ namespace
 
 	void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline)
 	{
+		AcquireSRWLockExclusive(&g_iris_lock);
+		g_iris_shaders.erase(pipeline.handle);
+		ReleaseSRWLockExclusive(&g_iris_lock);
 		for (std::atomic<uint64_t> &slot : g_ui_shaders)
 		{
 			uint64_t handle = pipeline.handle;
@@ -2061,6 +2142,8 @@ namespace
 		reshade::api::command_list *mine = queue->get_immediate_command_list();
 		if (!g_immediate.compare_exchange_strong(mine, nullptr))
 			return;
+		g_imm_iris.store(eye_layout::none);
+		forge::nr::clear_eye_targets();
 		forge::motion::release();
 		AcquireSRWLockShared(&g_states_lock);
 		const size_t held = g_held_states.size();
@@ -2141,6 +2224,11 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 	reshade::unregister_event<reshade::addon_event::destroy_effect_runtime>(&on_destroy_effect_runtime);
 	reshade::unregister_event<reshade::addon_event::init_effect_runtime>(&on_init_effect_runtime);
 	reshade::unregister_event<reshade::addon_event::init_swapchain>(&on_init_swapchain);
+	g_imm_iris.store(eye_layout::none);
+	forge::nr::clear_eye_targets();
+	AcquireSRWLockExclusive(&g_iris_lock);
+	g_iris_shaders.clear();
+	ReleaseSRWLockExclusive(&g_iris_lock);
 	forge::desktop::release();
 	if (g_runtime)
 		forge::motion::unbind(g_runtime);

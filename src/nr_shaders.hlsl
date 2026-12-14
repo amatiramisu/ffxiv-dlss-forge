@@ -12,7 +12,7 @@ cbuffer params : register(b0)
 	float4 g_mask_env;    // environment structure, tone, show groups, show estimate
 	float4 g_mask_near;   // near structure, tone, enabled, log2 end distance
 	float4 g_mask_far;    // far structure, tone, enabled, log2 start distance
-	float4 g_mask_depth;  // feather, inverted depth, 0, 0
+	float4 g_mask_depth;  // feather, inverted depth, original eye weight (0..1, 2 preview), eye code in red
 };
 
 #if defined(PACK_COLOR)
@@ -48,6 +48,7 @@ Texture2D<float4> g_model : register(t1);
 Texture2D<float4> g_proxy : register(t2);
 Texture2D<float> g_groups : register(t3);
 Texture2D<float4> g_probe : register(t4);
+Texture2D<float4> g_eye_material : register(t5);
 #endif
 
 static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
@@ -188,6 +189,25 @@ float4 ReadScaled(Texture2D<float4> image, int2 pixel)
 	}
 }
 
+// The active iris shader selects either target 0 alpha or target 1 red.
+// Decode each material before filtering. Blending codes can invent eyes.
+float EyeAt(int2 at)
+{
+	int2 texel = int2(g_guides.xy) + clamp(at, 0, int2(g_sizes.xy) - 1);
+	float4 material = g_eye_material.Load(int3(texel, 0));
+	float code = g_mask_depth.w != 0.0 ? material.r : material.a;
+	return round(code * 255.0) == 47.0 ? 1.0 : 0.0;
+}
+float EyeCoverage(int2 pixel)
+{
+	float2 uv = (float2(pixel) + 0.5) / float2(g_rect.zw) + g_motion_map.xy;
+	float2 pos = uv * float2(g_sizes.xy) - 0.5;
+	int2 lo = int2(floor(pos));
+	float2 f = frac(pos);
+	return lerp(lerp(EyeAt(lo), EyeAt(lo + int2(1, 0)), f.x),
+	            lerp(EyeAt(lo + int2(0, 1)), EyeAt(lo + 1), f.x), f.y);
+}
+
 float4 resolve(float4 position : SV_Position) : SV_Target
 {
 	int2 pixel = int2(position.xy);
@@ -222,6 +242,12 @@ float4 resolve(float4 position : SV_Position) : SV_Target
 	{
 		float weight = saturate(dot(abs(ReadScaled(g_probe, pixel).rgb - model), kLuma) * 12.0);
 		shown = lerp(shown, float3(1.0, 0.1, 0.1), weight * 0.7);
+	}
+	[branch] if (g_mask_depth.z != 0.0)
+	{
+		float coverage = EyeCoverage(pixel);
+		shown = g_mask_depth.z == 2.0 ? lerp(original.rgb * 0.25, float3(1.0, 0.05, 0.55), coverage)
+		                            : lerp(shown, original.rgb, coverage * g_mask_depth.z);
 	}
 	if (originalSide) shown = original.rgb;
 	if (outside) shown = 0.0;

@@ -85,7 +85,7 @@ namespace
 		bool pending_reset = false;
 		bool nr_before = false;
 		unsigned int nr_before_passes = 0;
-		float nr_display[8] = {};
+		float nr_display[9] = {};
 		uint64_t recreates = 0;
 		unsigned int last_render_w = 0, last_render_h = 0;
 
@@ -820,8 +820,9 @@ namespace
 		const bool before_ran = run_nr(run, p, *rec, s, out, bx, by, rw, rh, true,
 			game_reset != 0 || touched_reset, forge::nr::stage::before_upscaling);
 		const bool before_active = before_ran && s.nr.apply;
-		const float display[8] = { static_cast<float>(s.nr.debug_view), static_cast<float>(s.nr.compare), s.nr.split,
-			s.nr.swap ? 1.0f : 0.0f, s.nr.mask.show ? 1.0f : 0.0f, s.nr.show_automask ? 1.0f : 0.0f, s.nr.work_scale, s.nr.paper_white };
+		const float display[9] = { static_cast<float>(s.nr.debug_view), static_cast<float>(s.nr.compare), s.nr.split,
+			s.nr.swap ? 1.0f : 0.0f, s.nr.mask.show ? 1.0f : 0.0f, s.nr.show_automask ? 1.0f : 0.0f, s.nr.show_eyes ? 1.0f : 0.0f,
+			s.nr.work_scale, s.nr.paper_white };
 		if (before_active != rec->nr_before || (before_active &&
 			(forge::nr::get_status().reset_bits != 0 || rec->nr_before_passes != s.nr.pass_count() ||
 			std::memcmp(display, rec->nr_display, sizeof(display)) != 0)))

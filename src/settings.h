@@ -55,4 +55,6 @@ namespace forge
 	// Stores new settings. Bumps the feature generation when a value that needs a DLSS feature re-create changed.
 	void set_settings(const settings &s);
 	uint64_t feature_generation();
+	// Render-target binds need only this bit, not a copy of every pass.
+	bool eye_tracking_enabled();
 }
