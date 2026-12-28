@@ -12,6 +12,14 @@ Forge checks GitHub once per game launch for a newer stable release. Click the v
 DLSS 5 needs `nvngx_dlssnr.dll` next to `ffxiv_dx11.exe`.
 DSR / DL-DSR desktop resolutions on Linux require [proton-wineland-ffxiv](https://github.com/amatiramisu/proton-wineland-ffxiv) (use the release zip unless building from source).
 
+## DLSS 5 image quality
+
+Below 100% **Model resolution**, Forge applies the model's changes to the full-size SDR image. This keeps fine detail in areas the model leaves alone.
+
+If neural edits flicker, select **After upscaling** and turn on **Stabilize neural edits** under **Input and resolution**. Leave **Motion-guided history** on so Forge can track edits using the game's motion vectors and depth.
+
+Stabilization is off by default. It can soften moving details and uses about 95 MiB of extra VRAM at 4K. Use **Wipe** to compare the original frame with the stabilized result. **Side by side** and inspection views pause stabilization.
+
 ## Misc
 
 Unlike D3D12 bridges, Forge runs DLSS 5 straight on DXVK's Vulkan device, so it skips `vkd3d-proton`, a second GPU device, and the ReShade D3D12 headaches altogether. If you actually want the D3D12 fallback, set `FORGE_NR_BACKEND=d3d12` with `WINEDLLOVERRIDES=d3d12,d3d12core=n`.
@@ -27,7 +35,7 @@ Could be helpful if this ever get found. Could not. Don't care.
 
 The build needs zig. `build.sh` writes the add-on to `build/`. `build_shaders.sh` regenerates `src/nr_shaders.h` with Microsoft's `d3dcompiler_47.dll` under Proton.
 
-The overlay, update checker and Windows file metadata use the source version (v1.3.6) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.3.6 ./build.sh`.
+The overlay, update checker and Windows file metadata use the source version (v1.4.0) or the nearest release tag if it is newer. To override the version for a build, run `FORGE_VERSION=v1.4.0 ./build.sh`.
 
 ## License
 

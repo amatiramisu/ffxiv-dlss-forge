@@ -19,6 +19,23 @@ namespace forge::nr
 		return static_cast<float>(target - (motion_jittered ? 1 : 0)) * (previous - current);
 	}
 
+	// On equal grids the lookup is floor(((i + 0.5) / size + offset) * size).
+	// Leave eight FP32 epsilons for the divide, add and multiply, in UV units.
+	// Near a pixel boundary use the original shader calculation on the snapshot.
+	inline bool identity_guide_axis(unsigned int size, float offset)
+	{
+		return size && size <= 16384 && (std::fabs(offset) + 8.0f * 0x1p-23f) * static_cast<float>(size) < 0.5f;
+	}
+
+	// The Present copy and the packer must agree on every readable texel.
+	// Clip the physical footprint without changing the guide's logical grid.
+	constexpr std::array<unsigned int, 4> guide_footprint(unsigned int x, unsigned int y,
+		unsigned int w, unsigned int h, unsigned int texture_w, unsigned int texture_h)
+	{
+		if (x >= texture_w || y >= texture_h || !w || !h) return {};
+		return { x, y, w < texture_w - x ? w : texture_w - x, h < texture_h - y ? h : texture_h - y };
+	}
+
 	struct history_key
 	{
 		uintptr_t source = 0, context = 0;

@@ -17,7 +17,6 @@
 #include <atomic>
 #include <algorithm>
 #include <cwchar>
-#include <initializer_list>
 #include <utility>
 #include <vector>
 
@@ -171,6 +170,15 @@ namespace
 
 		view_cache &operator*() const { return *current; }
 		view_cache *operator->() const { return current; }
+		void forget(ID3D11Resource *res)
+		{
+			for (view_cache &e : entry)
+				if (e.res == res)
+				{
+					if (current == &e) current = nullptr;
+					e.release();
+				}
+		}
 		void release()
 		{
 			for (view_cache &e : entry)
@@ -248,6 +256,157 @@ namespace
 	constexpr unsigned int stats_cols = 8;
 	constexpr unsigned int row_chain = 0, row_frame = 1, row_motion = 2, row_near = 3;
 
+	bool typed_access(ID3D11Device *dev, DXGI_FORMAT format, UINT required)
+	{
+		D3D11_FEATURE_DATA_FORMAT_SUPPORT2 support = { format, 0 };
+		return SUCCEEDED(dev->CheckFeatureSupport(D3D11_FEATURE_FORMAT_SUPPORT2, &support, sizeof(support))) &&
+			(support.OutFormatSupport2 & required) == required;
+	}
+
+	// Stage views own their resource. Keep only the two alternating offscreen
+	// images; Present and buffers carrying DXGI_USAGE_BACK_BUFFER use local views.
+	struct stage_views
+	{
+		ID3D11Resource *image = nullptr;
+		ID3D11ShaderResourceView *srv = nullptr;
+		ID3D11RenderTargetView *rtv = nullptr;
+		ID3D11UnorderedAccessView *uav = nullptr;
+
+		ID3D11RenderTargetView *render_target(ID3D11Device *dev, ID3D11Resource *res, DXGI_FORMAT format)
+		{
+			if (!rtv)
+			{
+				D3D11_RENDER_TARGET_VIEW_DESC view = {};
+				view.Format = format;
+				view.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+				dev->CreateRenderTargetView(res, &view, &rtv);
+			}
+			return rtv;
+		}
+
+		void release()
+		{
+			safe_release(srv);
+			safe_release(rtv);
+			safe_release(uav);
+			image = nullptr;
+		}
+	};
+
+	// D3D11-local images. The views retain the texture.
+	struct local_target
+	{
+		ID3D11ShaderResourceView *srv = nullptr;
+		ID3D11RenderTargetView *rtv = nullptr;
+		ID3D11UnorderedAccessView *uav = nullptr;
+
+		bool create(ID3D11Device *dev, UINT w, UINT h, DXGI_FORMAT format, bool compute, bool render = true)
+		{
+			D3D11_TEXTURE2D_DESC desc = {};
+			desc.Width = w;
+			desc.Height = h;
+			desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
+			desc.Format = format;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+			if (render) desc.BindFlags |= D3D11_BIND_RENDER_TARGET;
+			if (compute) desc.BindFlags |= D3D11_BIND_UNORDERED_ACCESS;
+			ID3D11Texture2D *texture = nullptr;
+			if (FAILED(dev->CreateTexture2D(&desc, nullptr, &texture))) return false;
+			const bool ok = SUCCEEDED(dev->CreateShaderResourceView(texture, nullptr, &srv)) &&
+				(!render || SUCCEEDED(dev->CreateRenderTargetView(texture, nullptr, &rtv))) &&
+				(!compute || SUCCEEDED(dev->CreateUnorderedAccessView(texture, nullptr, &uav)));
+			texture->Release();
+			return ok;
+		}
+
+		void release()
+		{
+			safe_release(srv);
+			safe_release(rtv);
+			safe_release(uav);
+		}
+	};
+
+	struct edit_history
+	{
+		local_target edit[2], depth[2];
+		ID3D11PixelShader *shader = nullptr, *scaled_shader = nullptr;
+		ID3D11ComputeShader *inplace = nullptr, *inplace_scaled = nullptr;
+		ID3D11SamplerState *sampler = nullptr;
+		UINT width = 0, height = 0, read = 0, passes = 0;
+		bool inverted = false;
+
+		void release()
+		{
+			for (auto &t : edit) t.release();
+			for (auto &t : depth) t.release();
+			safe_release(shader);
+			safe_release(scaled_shader);
+			safe_release(inplace);
+			safe_release(inplace_scaled);
+			safe_release(sampler);
+			width = height = read = passes = 0;
+		}
+
+		bool ensure(ID3D11Device *dev, UINT w, UINT h, bool compute)
+		{
+			if (width == w && height == h) return shader != nullptr;
+			release();
+			D3D11_SAMPLER_DESC sd = {};
+			sd.Filter = D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+			sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+			sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+			bool ok = SUCCEEDED(dev->CreatePixelShader(nr_stabilize, sizeof(nr_stabilize), nullptr, &shader)) &&
+				SUCCEEDED(dev->CreatePixelShader(nr_stabilize_scaled, sizeof(nr_stabilize_scaled), nullptr, &scaled_shader)) &&
+				SUCCEEDED(dev->CreateSamplerState(&sd, &sampler));
+			const auto allocate = [&](bool uav) {
+				for (UINT i = 0; i < 2; ++i)
+					if (!edit[i].create(dev, w, h, DXGI_FORMAT_R8G8B8A8_UNORM, uav) ||
+						!depth[i].create(dev, w, h, DXGI_FORMAT_R16_FLOAT, uav)) return false;
+				return true;
+			};
+			if (ok && compute && typed_access(dev, DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE) &&
+				typed_access(dev, DXGI_FORMAT_R16_FLOAT, D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+			{
+				const bool ready = SUCCEEDED(dev->CreateComputeShader(nr_inplace_stabilize, sizeof(nr_inplace_stabilize), nullptr, &inplace)) &&
+					SUCCEEDED(dev->CreateComputeShader(nr_inplace_stabilize_scaled, sizeof(nr_inplace_stabilize_scaled), nullptr, &inplace_scaled)) &&
+					allocate(true);
+				if (!ready)
+				{
+					for (auto &t : edit) t.release();
+					for (auto &t : depth) t.release();
+					safe_release(inplace);
+					safe_release(inplace_scaled);
+				}
+			}
+			if (ok && !inplace) ok = allocate(false);
+			if (!ok)
+			{
+				// Fall back to the ordinary resolve until toggled or resized.
+				release();
+				FORGE_LOG("DLSS NR: cannot create %ux%u edit history, using unfiltered output", w, h);
+			}
+			width = w;
+			height = h;
+			return ok;
+		}
+	};
+
+	// Select the whole packing family from the actual typed color view.
+	struct sdr_packing
+	{
+		ID3D11ComputeShader *color = nullptr, *scaled = nullptr;
+		ID3D11ComputeShader *frame = nullptr, *frame_mask = nullptr;
+
+		void release()
+		{
+			safe_release(color);
+			safe_release(scaled);
+			safe_release(frame);
+			safe_release(frame_mask);
+		}
+	};
+
 	struct frame_record
 	{
 		bool pending = false;
@@ -280,6 +439,7 @@ namespace
 		ID3D12Resource *query_readback = nullptr;
 		uint64_t query_done[ring] = {};
 		uint64_t ts_freq = 0;
+		double gpu_ms = -1.0; // render thread, published with the frame status
 
 		PFN_D3D12_Init_ProjectID init = nullptr;
 		PFN_D3D12_GetParams get_caps = nullptr;
@@ -301,6 +461,7 @@ namespace
 		bool probe = false;
 		bool history_valid = false;
 		forge::nr::history_key history;
+		edit_history edits;
 		std::array<float, 2> history_jitter = {};
 		uint64_t history_present = 0, probe_revision = 0;
 
@@ -317,17 +478,30 @@ namespace
 		DXGI_FORMAT probe_format = DXGI_FORMAT_UNKNOWN;
 		bool probe_dirty = false;
 		bool mask_logged = false;
-		// D3D11 only: the untouched DLSS output region
+		bool uniform_mask = false, uniform_groups = false;
+		std::array<float, 2> uniform_values = {};
+		stage_views stage_cache[2];
+		forge::nr::stage position = forge::nr::stage::after_upscaling;
+		// Fallback snapshot and separate render target, allocated independently.
 		ID3D11Texture2D *keep = nullptr;
 		ID3D11ShaderResourceView *keep_srv = nullptr;
 		ID3D11Texture2D *output = nullptr;
 		ID3D11RenderTargetView *output_rtv = nullptr;
 		ID3D11ShaderResourceView *output_srv = nullptr;
-		unsigned int keep_w = 0, keep_h = 0;
-		DXGI_FORMAT keep_format = DXGI_FORMAT_UNKNOWN;
+		unsigned int stage_w = 0, stage_h = 0;
+		DXGI_FORMAT stage_format = DXGI_FORMAT_UNKNOWN;
+		bool typed_stage = false;
 
-		ID3D11ComputeShader *pack_color_cs = nullptr, *pack_guides_cs = nullptr, *pack_work_cs = nullptr, *pack_mask_cs = nullptr;
-		ID3D11PixelShader *resolve_ps = nullptr;
+		ID3D11ComputeShader *pack_color_cs = nullptr, *pack_work_cs = nullptr;
+		ID3D11ComputeShader *pack_guides_cs = nullptr, *pack_guides_mask_cs = nullptr;
+		ID3D11ComputeShader *capture_cs = nullptr, *present_mask_cs = nullptr, *spill_cs = nullptr;
+		local_target motion_signs;
+		unsigned int compact_frames = 0;
+		sdr_packing sdr, sdr_unorm;
+		ID3D11ComputeShader *inplace_cs = nullptr, *inplace_scaled_cs = nullptr, *inplace_plain_scaled_cs = nullptr;
+		ID3D11PixelShader *resolve_ps = nullptr, *resolve_native_ps = nullptr, *resolve_scaled_ps = nullptr;
+		ID3D11PixelShader *plain_native_ps = nullptr, *plain_scaled_ps = nullptr, *rgb_ps = nullptr, *rgb_view_ps = nullptr;
+		ID3D11BlendState *rgb_only = nullptr;
 		ID3D11VertexShader *output_vs = nullptr;
 		ID3D11RasterizerState *rasterizer = nullptr;
 		ID3DDeviceContextState *context_state = nullptr;
@@ -360,19 +534,53 @@ namespace
 	forge::nr::eye_layout eye_channel = forge::nr::eye_layout::none;
 	uint64_t eye_serial = 0;
 
+	struct capture_surface
+	{
+		ID3D11Texture2D *image = nullptr;
+		ID3D11UnorderedAccessView *uav = nullptr;
+
+		void release()
+		{
+			// These private images can never come back through the game.
+			if (image)
+			{
+				g.depth_in.forget(image);
+				g.motion_in.forget(image);
+			}
+			safe_release(uav);
+			safe_release(image);
+		}
+
+		bool ensure(ID3D11Device *dev, D3D11_TEXTURE2D_DESC desc, bool writable)
+		{
+			D3D11_TEXTURE2D_DESC old = {};
+			if (image) image->GetDesc(&old);
+			if (image && old.Width == desc.Width && old.Height == desc.Height && old.Format == desc.Format && (!writable || uav))
+				return true;
+			release();
+			desc.MipLevels = desc.ArraySize = 1;
+			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | (writable ? D3D11_BIND_UNORDERED_ACCESS : 0);
+			desc.Usage = D3D11_USAGE_DEFAULT;
+			desc.CPUAccessFlags = desc.MiscFlags = 0;
+			return SUCCEEDED(dev->CreateTexture2D(&desc, nullptr, &image)) &&
+				(!writable || SUCCEEDED(dev->CreateUnorderedAccessView(image, nullptr, &uav)));
+		}
+	};
+
 	struct present_capture
 	{
 		forge::nr::frame metadata;
 		ID3D11Device *device = nullptr;
-		ID3D11Texture2D *depth = nullptr, *motion = nullptr;
+		capture_surface depth, motion;
+		float correction[2] = {};
 		uint64_t serial = 0;   // presents when captured
 		bool ready = false;
 
 		void release()
 		{
 			ready = false;
-			safe_release(depth);
-			safe_release(motion);
+			depth.release();
+			motion.release();
 			safe_release(device);
 			metadata = {};
 		}
@@ -382,8 +590,14 @@ namespace
 	present_capture g_captures[2];
 	unsigned int g_capture_next = 0;
 
+	// At most one capture can borrow the model's guide images. Save it back
+	// to its private slot before another evaluation reuses those images.
+	present_capture *g_prepared = nullptr;
+	bool save_prepared_guides();
+
 	void release_captures()
 	{
+		g_prepared = nullptr;
 		for (present_capture &c : g_captures)
 			c.release();
 	}
@@ -437,7 +651,7 @@ namespace
 		set_reason("%s", buf);
 		AcquireSRWLockExclusive(&g.lock);
 		g.st.failed = true;
-		g.st.active = false;
+		g.st.active = g.st.stabilizing = g.st.reprojecting = false;
 		ReleaseSRWLockExclusive(&g.lock);
 	}
 
@@ -500,9 +714,7 @@ namespace
 		if (g.v.query_results(g.v.dev, g.v.queries, 2 * s, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || ts[1] <= ts[0])
 			return;
 		const double ms = static_cast<double>(ts[1] - ts[0]) * g.v.ts_period / 1.0e6;
-		AcquireSRWLockExclusive(&g.lock);
-		g.st.gpu_ms = g.st.gpu_ms < 0.0 ? ms : g.st.gpu_ms * 0.9 + ms * 0.1;
-		ReleaseSRWLockExclusive(&g.lock);
+		g.gpu_ms = g.gpu_ms < 0.0 ? ms : g.gpu_ms * 0.9 + ms * 0.1;
 	}
 
 	// Waits for the slot's last submission and reads its timestamps
@@ -519,14 +731,14 @@ namespace
 
 	// Submits the slot's command buffer on DXVK's queue. DXVK first submits everything it has recorded, so the
 	// model runs after the packing and before anything the game records afterwards.
-	bool vk_submit(unsigned int s)
+	bool vk_submit(unsigned int s, LONGLONG flush_ticks = 0)
 	{
 		LARGE_INTEGER t0, t1, freq;
 		QueryPerformanceCounter(&t0);
 		g.v.interop->FlushRenderingCommands();
 		QueryPerformanceCounter(&t1);
 		QueryPerformanceFrequency(&freq);
-		const double ms = 1000.0 * static_cast<double>(t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
+		const double ms = 1000.0 * static_cast<double>(flush_ticks + t1.QuadPart - t0.QuadPart) / static_cast<double>(freq.QuadPart);
 		g.v.sync_ms = g.v.sync_ms < 0.0 ? ms : g.v.sync_ms * 0.9 + ms * 0.1;
 		VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
 		si.commandBufferCount = 1;
@@ -718,29 +930,63 @@ namespace
 		g.feature_w = g.feature_h = 0;
 	}
 
-	bool release_resources()
+	void release_groups()
 	{
-		if (!wait_idle())
-			return false;
-		release_features();
+		safe_release(g.groups_srv);
+		safe_release(g.groups_uav);
+		safe_release(g.groups);
+		g.groups_w = g.groups_h = 0;
+		g.uniform_groups = false;
+	}
+
+	// All work-size images retire together, after the feature drain and
+	// before any replacement image records its first layout transition.
+	void release_model_images()
+	{
 		release_shared_tex(g.proxy);
 		release_shared_tex(g.model[0]);
 		release_shared_tex(g.model[1]);
 		release_shared_tex(g.depth);
 		release_shared_tex(g.motion);
+		g.motion_signs.release();
+		g.compact_frames = 0;
 		release_shared_tex(g.mask);
-		safe_release(g.groups_srv);
-		safe_release(g.groups_uav);
-		safe_release(g.groups);
-		g.groups_w = g.groups_h = 0;
+		g.uniform_mask = false;
 		g.probe_dirty = !g.probe_mask.empty();
-		safe_release(g.keep_srv);
-		safe_release(g.keep);
+		release_groups();
+	}
+
+	void release_output()
+	{
 		safe_release(g.output_rtv);
 		safe_release(g.output_srv);
 		safe_release(g.output);
-		g.keep_w = g.keep_h = 0;
-		g.keep_format = DXGI_FORMAT_UNKNOWN;
+	}
+
+	void release_snapshot()
+	{
+		safe_release(g.keep_srv);
+		safe_release(g.keep);
+	}
+
+	void release_stage_images()
+	{
+		for (auto &v : g.stage_cache) v.release();
+		release_snapshot();
+		release_output();
+		g.stage_w = g.stage_h = 0;
+		g.stage_format = DXGI_FORMAT_UNKNOWN;
+		g.typed_stage = false;
+	}
+
+	bool release_resources()
+	{
+		if (!wait_idle())
+			return false;
+		release_features();
+		release_model_images();
+		g.edits.release();
+		release_stage_images();
 		g.depth_in.release();
 		g.motion_in.release();
 		g.eye_in.release();
@@ -753,10 +999,25 @@ namespace
 		if (!release_resources())
 			return false;
 		safe_release(g.pack_color_cs);
-		safe_release(g.pack_guides_cs);
 		safe_release(g.pack_work_cs);
-		safe_release(g.pack_mask_cs);
+		g.sdr.release();
+		g.sdr_unorm.release();
+		safe_release(g.pack_guides_cs);
+		safe_release(g.pack_guides_mask_cs);
+		safe_release(g.capture_cs);
+		safe_release(g.spill_cs);
+		safe_release(g.present_mask_cs);
+		safe_release(g.inplace_cs);
+		safe_release(g.inplace_scaled_cs);
+		safe_release(g.inplace_plain_scaled_cs);
+		safe_release(g.rgb_ps);
+		safe_release(g.rgb_view_ps);
+		safe_release(g.rgb_only);
+		safe_release(g.plain_native_ps);
+		safe_release(g.plain_scaled_ps);
 		safe_release(g.resolve_ps);
+		safe_release(g.resolve_native_ps);
+		safe_release(g.resolve_scaled_ps);
 		safe_release(g.output_vs);
 		safe_release(g.rasterizer);
 		safe_release(g.context_state);
@@ -1093,7 +1354,7 @@ namespace
 
 	bool detach_d3d11()
 	{
-		if (!release_device_objects())
+		if (!save_prepared_guides() || !release_device_objects())
 			return false;
 		safe_release(g.fence11);
 		safe_release(g.v.interop);
@@ -1200,9 +1461,22 @@ namespace
 		if (g.context_state != nullptr)
 			return true;
 		struct kernel { const unsigned char *code; size_t size; ID3D11ComputeShader **out; };
-		for (const kernel &k : { kernel { nr_pack_color, sizeof(nr_pack_color), &g.pack_color_cs }, kernel { nr_pack_guides, sizeof(nr_pack_guides), &g.pack_guides_cs },
-				 kernel { nr_pack_work, sizeof(nr_pack_work), &g.pack_work_cs }, kernel { nr_pack_mask, sizeof(nr_pack_mask), &g.pack_mask_cs },
-				 kernel { nr_stats, sizeof(nr_stats), &g.stats_cs } })
+		const kernel kernels[] = {
+			{ nr_pack_color, sizeof(nr_pack_color), &g.pack_color_cs },
+			{ nr_pack_work, sizeof(nr_pack_work), &g.pack_work_cs },
+			{ nr_pack_color_sdr, sizeof(nr_pack_color_sdr), &g.sdr.color },
+			{ nr_pack_work_sdr, sizeof(nr_pack_work_sdr), &g.sdr.scaled },
+			{ nr_pack_frame, sizeof(nr_pack_frame), &g.sdr.frame },
+			{ nr_pack_frame_mask, sizeof(nr_pack_frame_mask), &g.sdr.frame_mask },
+			{ nr_pack_color_sdr_unorm, sizeof(nr_pack_color_sdr_unorm), &g.sdr_unorm.color },
+			{ nr_pack_work_sdr_unorm, sizeof(nr_pack_work_sdr_unorm), &g.sdr_unorm.scaled },
+			{ nr_pack_frame_unorm, sizeof(nr_pack_frame_unorm), &g.sdr_unorm.frame },
+			{ nr_pack_frame_mask_unorm, sizeof(nr_pack_frame_mask_unorm), &g.sdr_unorm.frame_mask },
+			{ nr_pack_guides, sizeof(nr_pack_guides), &g.pack_guides_cs },
+			{ nr_pack_guides_mask, sizeof(nr_pack_guides_mask), &g.pack_guides_mask_cs },
+			{ nr_stats, sizeof(nr_stats), &g.stats_cs }
+		};
+		for (const kernel &k : kernels)
 		{
 			if (FAILED(g.dev11->CreateComputeShader(k.code, k.size, nullptr, k.out)))
 			{
@@ -1224,6 +1498,10 @@ namespace
 		const D3D_FEATURE_LEVEL level = g.dev11->GetFeatureLevel();
 		bool ok = SUCCEEDED(g.dev11->CreateBuffer(&bd, nullptr, &g.cb)) &&
 			SUCCEEDED(g.dev11->CreatePixelShader(nr_resolve, sizeof(nr_resolve), nullptr, &g.resolve_ps)) &&
+			SUCCEEDED(g.dev11->CreatePixelShader(nr_resolve_sdr_native, sizeof(nr_resolve_sdr_native), nullptr, &g.resolve_native_ps)) &&
+			SUCCEEDED(g.dev11->CreatePixelShader(nr_resolve_sdr_scaled, sizeof(nr_resolve_sdr_scaled), nullptr, &g.resolve_scaled_ps)) &&
+			SUCCEEDED(g.dev11->CreatePixelShader(nr_resolve_plain_native, sizeof(nr_resolve_plain_native), nullptr, &g.plain_native_ps)) &&
+			SUCCEEDED(g.dev11->CreatePixelShader(nr_resolve_plain_scaled, sizeof(nr_resolve_plain_scaled), nullptr, &g.plain_scaled_ps)) &&
 			SUCCEEDED(g.dev11->CreateVertexShader(nr_output_vs, sizeof(nr_output_vs), nullptr, &g.output_vs)) &&
 			SUCCEEDED(g.dev11->CreateRasterizerState(&rd, &g.rasterizer)) &&
 			SUCCEEDED(g.dev11->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void **>(&device)));
@@ -1234,8 +1512,30 @@ namespace
 			release_device_objects();
 			g.shader_failed = true;
 			fail("output shaders or D3D11.1 context state could not be created");
+			return false;
 		}
-		return ok;
+		// These optional paths must never make the ordinary resolve unavailable.
+		if (SUCCEEDED(g.dev11->CreateComputeShader(nr_capture_present, sizeof(nr_capture_present), nullptr, &g.capture_cs)))
+		{
+			g.dev11->CreateComputeShader(nr_pack_present_mask, sizeof(nr_pack_present_mask), nullptr, &g.present_mask_cs);
+			if (typed_access(g.dev11, DXGI_FORMAT_R8_UINT, D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE))
+				g.dev11->CreateComputeShader(nr_spill_present, sizeof(nr_spill_present), nullptr, &g.spill_cs);
+		}
+		D3D11_BLEND_DESC blend = {};
+		blend.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_RED | D3D11_COLOR_WRITE_ENABLE_GREEN | D3D11_COLOR_WRITE_ENABLE_BLUE;
+		if (SUCCEEDED(g.dev11->CreateBlendState(&blend, &g.rgb_only)))
+		{
+			g.dev11->CreatePixelShader(nr_resolve_rgb, sizeof(nr_resolve_rgb), nullptr, &g.rgb_ps);
+			g.dev11->CreatePixelShader(nr_resolve_rgb_view, sizeof(nr_resolve_rgb_view), nullptr, &g.rgb_view_ps);
+		}
+		D3D11_FEATURE_DATA_D3D11_OPTIONS2 caps = {};
+		if (SUCCEEDED(g.dev11->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS2, &caps, sizeof(caps))) && caps.TypedUAVLoadAdditionalFormats)
+		{
+			g.dev11->CreateComputeShader(nr_inplace, sizeof(nr_inplace), nullptr, &g.inplace_cs);
+			g.dev11->CreateComputeShader(nr_inplace_scaled, sizeof(nr_inplace_scaled), nullptr, &g.inplace_scaled_cs);
+			g.dev11->CreateComputeShader(nr_inplace_plain_scaled, sizeof(nr_inplace_plain_scaled), nullptr, &g.inplace_plain_scaled_cs);
+		}
+		return true;
 	}
 
 	bool ensure_shared(shared_tex &t, unsigned int w, unsigned int h, DXGI_FORMAT fmt, const char *what)
@@ -1244,6 +1544,7 @@ namespace
 			return true;
 		if (t.t11 != nullptr && !wait_idle())
 			return false;
+		if (&t == &g.mask) g.uniform_mask = false;
 		release_shared_tex(t);
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
@@ -1301,20 +1602,11 @@ namespace
 		return true;
 	}
 
-	// Same-format copies support SR inputs and swapchain buffers with any bind flags.
-	bool ensure_keep(unsigned int w, unsigned int h, DXGI_FORMAT format)
+	bool ensure_keep()
 	{
-		format = typed_uav_format(format);
-		if (g.keep != nullptr && g.keep_srv != nullptr && g.output_rtv != nullptr && g.output_srv != nullptr &&
-			g.keep_w == w && g.keep_h == h && g.keep_format == format)
-			return true;
-		safe_release(g.keep_srv);
-		safe_release(g.keep);
-		safe_release(g.output_rtv);
-		safe_release(g.output_srv);
-		safe_release(g.output);
-		g.keep_w = g.keep_h = 0;
-		g.keep_format = DXGI_FORMAT_UNKNOWN;
+		if (g.keep_srv) return true;
+		const UINT w = g.stage_w, h = g.stage_h;
+		const DXGI_FORMAT format = g.stage_format;
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
 		td.Height = h;
@@ -1324,27 +1616,142 @@ namespace
 		td.SampleDesc.Count = 1;
 		td.Usage = D3D11_USAGE_DEFAULT;
 		td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-		bool ok = SUCCEEDED(g.dev11->CreateTexture2D(&td, nullptr, &g.keep)) &&
-			SUCCEEDED(g.dev11->CreateShaderResourceView(g.keep, nullptr, &g.keep_srv));
-		td.BindFlags |= D3D11_BIND_RENDER_TARGET;
-		ok = ok && SUCCEEDED(g.dev11->CreateTexture2D(&td, nullptr, &g.output)) &&
-			SUCCEEDED(g.dev11->CreateRenderTargetView(g.output, nullptr, &g.output_rtv)) &&
-			SUCCEEDED(g.dev11->CreateShaderResourceView(g.output, nullptr, &g.output_srv));
-		if (!ok)
+		if (FAILED(g.dev11->CreateTexture2D(&td, nullptr, &g.keep)) ||
+			FAILED(g.dev11->CreateShaderResourceView(g.keep, nullptr, &g.keep_srv)))
 		{
-			safe_release(g.keep_srv);
-			safe_release(g.keep);
-			safe_release(g.output_rtv);
-			safe_release(g.output_srv);
-			safe_release(g.output);
-			fail("frame copies %ux%u format %d could not be created", w, h, static_cast<int>(format));
+			release_stage_images();
+			fail("frame copy %ux%u format %d could not be created", w, h, static_cast<int>(format));
 			return false;
 		}
-		g.keep_w = w;
-		g.keep_h = h;
-		g.keep_format = format;
 		return true;
 	}
+
+	// Only the fallback and frame log need a separate, readable resolve target.
+	bool ensure_output()
+	{
+		if (g.output_srv) return true;
+		D3D11_TEXTURE2D_DESC td = {};
+		g.keep->GetDesc(&td);
+		td.BindFlags |= D3D11_BIND_RENDER_TARGET;
+		if (FAILED(g.dev11->CreateTexture2D(&td, nullptr, &g.output)) ||
+			FAILED(g.dev11->CreateRenderTargetView(g.output, nullptr, &g.output_rtv)) ||
+			FAILED(g.dev11->CreateShaderResourceView(g.output, nullptr, &g.output_srv)))
+		{
+			release_output();
+			fail("resolve target %ux%u format %d could not be created", td.Width, td.Height, static_cast<int>(td.Format));
+			return false;
+		}
+		return true;
+	}
+
+	bool unorm_color(DXGI_FORMAT format)
+	{
+		return format == DXGI_FORMAT_R8G8B8A8_UNORM || format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+			format == DXGI_FORMAT_R10G10B10A2_UNORM;
+	}
+
+	void set_stage(const forge::nr::frame &f, DXGI_FORMAT format, forge::nr::stage position)
+	{
+		format = typed_uav_format(format);
+		if (g.stage_format == format && g.stage_w == f.w && g.stage_h == f.h && g.position == position) return;
+		release_stage_images();
+		g.stage_w = f.w;
+		g.stage_h = f.h;
+		g.stage_format = format;
+		g.position = position;
+		g.typed_stage = g.inplace_cs && g.inplace_scaled_cs && typed_access(g.dev11, format,
+			D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE);
+	}
+
+	stage_views &stage_views_for(ID3D11Resource *image, stage_views &local)
+	{
+		if (g.position == forge::nr::stage::present) return local;
+		auto &a = g.stage_cache[0], &b = g.stage_cache[1];
+		if (b.image == image) std::swap(a, b);
+		if (a.image == image) return a;
+		IDXGIResource *resource = nullptr;
+		if (FAILED(image->QueryInterface(__uuidof(IDXGIResource), reinterpret_cast<void **>(&resource)))) return local;
+		DXGI_USAGE usage = 0;
+		const bool cacheable = SUCCEEDED(resource->GetUsage(&usage)) && !(usage & DXGI_USAGE_BACK_BUFFER);
+		resource->Release();
+		if (!cacheable) return local;
+		std::swap(a, b);
+		a.release();
+		return a;
+	}
+
+	// Source and destination are selected together. An in-place operation reads
+	// the stage SRV only while packing; dispatch() unbinds it before any writes.
+	struct resolve_target
+	{
+		stage_views local;
+		ID3D11ShaderResourceView *source = nullptr;
+		ID3D11RenderTargetView *direct = nullptr;
+		ID3D11UnorderedAccessView *inplace = nullptr;
+		ID3D11PixelShader *rgb = nullptr;
+		bool skip = false;
+
+		~resolve_target() { local.release(); }
+
+		bool prepare(const forge::nr::frame &f, const D3D11_TEXTURE2D_DESC &desc, const cb_data &cb,
+			bool pointwise, bool eyes, bool edits)
+		{
+			const bool unorm = unorm_color(g.stage_format);
+			// UNORM needs no store. A float surface can quiet signalling NaNs.
+			skip = !cb.modes[2] && unorm && !g.frame_log;
+			const bool compatible = unorm || g.stage_format == DXGI_FORMAT_R16G16B16A16_FLOAT ||
+				g.stage_format == DXGI_FORMAT_R32G32B32A32_FLOAT;
+			if (compatible && !g.frame_log && desc.ArraySize == 1 &&
+				desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB && desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
+				f.image != f.depth && f.image != f.motion && (!eyes || f.image != g.eye_in->res))
+			{
+				auto &v = stage_views_for(f.image, local);
+				const bool draw = !skip && (desc.BindFlags & D3D11_BIND_RENDER_TARGET) &&
+					(!edits || (desc.Width == f.w && desc.Height == f.h));
+				const bool native = cb.sizes[2] == f.w && cb.sizes[3] == f.h;
+				// Full-size and larger answers can leave the original side of a wipe untouched.
+				// Inspection uses the raw model or proxy even below the stage resolution.
+				const bool full = cb.sizes[2] >= f.w && cb.sizes[3] >= f.h;
+				const bool inspection = cb.modes[0] && cb.modes[1] && cb.modes[2] && cb.modes[3] != 1 &&
+					!cb.mask_env[2] && !cb.mask_env[3];
+				const bool roundtrip = !cb.modes[2] && g.stage_format == DXGI_FORMAT_R16G16B16A16_FLOAT;
+				const bool compute = (pointwise || roundtrip) && g.typed_stage && (desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS) &&
+					(!edits || g.edits.inplace);
+				auto *shader = native && !cb.modes[3] && (pointwise || cb.modes[1] == 2) ? g.rgb_ps : g.rgb_view_ps;
+				const bool try_rgb = draw && !eyes && !edits && shader &&
+					(inspection || (pointwise && full && (native || cb.modes[3] || !compute)));
+				if ((skip || try_rgb || compute) && (desc.BindFlags & D3D11_BIND_SHADER_RESOURCE) && !v.srv)
+				{
+					D3D11_SHADER_RESOURCE_VIEW_DESC view = {};
+					view.Format = g.stage_format;
+					view.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+					view.Texture2D.MipLevels = 1;
+					g.dev11->CreateShaderResourceView(f.image, &view, &v.srv);
+				}
+				if (try_rgb && v.srv) direct = v.render_target(g.dev11, f.image, g.stage_format);
+				if (direct) rgb = shader;
+				if (!rgb && compute && v.srv)
+				{
+					if (!v.uav)
+					{
+						D3D11_UNORDERED_ACCESS_VIEW_DESC view = {};
+						view.Format = g.stage_format;
+						view.ViewDimension = D3D11_UAV_DIMENSION_TEXTURE2D;
+						g.dev11->CreateUnorderedAccessView(f.image, &view, &v.uav);
+					}
+					inplace = v.uav;
+				}
+				if (draw && !inplace && !(try_rgb && v.srv)) direct = v.render_target(g.dev11, f.image, g.stage_format);
+				if (skip || rgb || inplace) source = v.srv;
+				if (v.srv || v.rtv || v.uav) v.image = f.image;
+			}
+			if (source) release_snapshot();
+			else if (!ensure_keep()) return false;
+			if (!direct && !inplace && !skip) return ensure_output();
+			release_output();
+			return true;
+		}
+	};
 
 	// Frame log: the probe texture, the probe's constant buffer and the read-back ring
 	bool ensure_stats()
@@ -1441,9 +1848,7 @@ namespace
 	{
 		if (g.groups != nullptr && g.groups_w == w && g.groups_h == h)
 			return true;
-		safe_release(g.groups_srv);
-		safe_release(g.groups_uav);
-		safe_release(g.groups);
+		release_groups();
 		D3D11_TEXTURE2D_DESC td = {};
 		td.Width = w;
 		td.Height = h;
@@ -1457,9 +1862,7 @@ namespace
 			FAILED(g.dev11->CreateShaderResourceView(g.groups, nullptr, &g.groups_srv)) ||
 			FAILED(g.dev11->CreateUnorderedAccessView(g.groups, nullptr, &g.groups_uav)))
 		{
-			safe_release(g.groups_srv);
-			safe_release(g.groups_uav);
-			safe_release(g.groups);
+			release_groups();
 			fail("mask group texture %ux%u could not be created", w, h);
 			return false;
 		}
@@ -1623,8 +2026,8 @@ namespace
 		{
 			if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void **>(&context))))
 				return false;
+			// Our private state starts at defaults and restore() always clears it.
 			context->SwapDeviceContextState(g.context_state, &previous);
-			context->ClearState();
 			return true;
 		}
 		void restore()
@@ -1638,23 +2041,191 @@ namespace
 		~cs_state() { restore(); }
 	};
 
-	void dispatch(ID3D11DeviceContext *ctx, ID3D11ComputeShader *cs, std::initializer_list<ID3D11ShaderResourceView *> srvs, std::initializer_list<std::pair<UINT, ID3D11UnorderedAccessView *>> uavs, unsigned int w, unsigned int h)
+	// Each kernel owns a dense range starting at zero. Clear that same range
+	// immediately so a later dispatch can bind an output as an input.
+	template <size_t S, size_t U>
+	void dispatch(ID3D11DeviceContext *ctx, ID3D11ComputeShader *cs, ID3D11ShaderResourceView *const (&srvs)[S],
+		ID3D11UnorderedAccessView *const (&uavs)[U], unsigned int w, unsigned int h)
 	{
-		ID3D11UnorderedAccessView *u[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-		for (const auto &p : uavs)
-			u[p.first] = p.second;
-		ctx->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, u, nullptr);
-		ID3D11ShaderResourceView *s[6] = {};
-		UINT i = 0;
-		for (ID3D11ShaderResourceView *v : srvs)
-			s[i++] = v;
-		ctx->CSSetShaderResources(0, 6, s);
+		static_assert(U <= D3D11_PS_CS_UAV_REGISTER_COUNT && S <= D3D11_COMMONSHADER_INPUT_RESOURCE_SLOT_COUNT);
+		ctx->CSSetUnorderedAccessViews(0, U, uavs, nullptr);
+		ctx->CSSetShaderResources(0, S, srvs);
 		ctx->CSSetShader(cs, nullptr, 0);
 		ctx->Dispatch((w + 7) / 8, (h + 7) / 8, 1);
-		ID3D11UnorderedAccessView *nu[D3D11_PS_CS_UAV_REGISTER_COUNT] = {};
-		ctx->CSSetUnorderedAccessViews(0, D3D11_PS_CS_UAV_REGISTER_COUNT, nu, nullptr);
-		ID3D11ShaderResourceView *ns[6] = {};
-		ctx->CSSetShaderResources(0, 6, ns);
+		ID3D11UnorderedAccessView *nu[U] = {};
+		ID3D11ShaderResourceView *ns[S] = {};
+		ctx->CSSetUnorderedAccessViews(0, U, nu, nullptr);
+		ctx->CSSetShaderResources(0, S, ns);
+	}
+
+	bool save_prepared_guides()
+	{
+		if (!g_prepared) return true;
+		D3D11_TEXTURE2D_DESC desc = {};
+		g.depth.t11->GetDesc(&desc);
+		if (!g_prepared->depth.ensure(g_prepared->device, desc, true)) return false;
+		const bool compact = g.motion.t11 && g_prepared->metadata.motion == g.motion.t11;
+		if (compact)
+		{
+			desc.Format = motion_format;
+			if (!g_prepared->motion.ensure(g_prepared->device, desc, true)) return false;
+		}
+		ID3D11DeviceContext *ctx = nullptr;
+		g_prepared->device->GetImmediateContext(&ctx);
+		if (compact)
+		{
+			cs_state saved;
+			if (!saved.save(ctx)) { ctx->Release(); return false; }
+			cb_data cb = {};
+			cb.sizes[0] = desc.Width;
+			cb.sizes[1] = desc.Height;
+			ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
+			ctx->CSSetConstantBuffers(0, 1, &g.cb);
+			dispatch(ctx, g.spill_cs, { g.depth.srv, g.motion.srv, g.motion_signs.srv },
+				{ g_prepared->depth.uav, g_prepared->motion.uav }, desc.Width, desc.Height);
+			g_prepared->metadata.motion = g_prepared->motion.image;
+		}
+		else ctx->CopyResource(g_prepared->depth.image, g.depth.t11);
+		ctx->Release();
+		g_prepared->metadata.depth = g_prepared->depth.image;
+		g_prepared = nullptr;
+		return true;
+	}
+
+	void pack_frame(const forge::nr::frame &f, const resolve_target &target, cb_data &cb,
+		bool scaled, bool painted_mask, bool show_groups, bool prepared = false)
+	{
+		auto *source = target.source;
+		if (!source)
+		{
+			const D3D11_BOX box = { f.x, f.y, 0, f.x + f.w, f.y + f.h, 1 };
+			f.ctx->CopySubresourceRegion(g.keep, 0, 0, 0, 0, f.image, 0, &box);
+			source = g.keep_srv;
+			cb.rect[0] = cb.rect[1] = 0;
+		}
+		f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
+		f.ctx->CSSetConstantBuffers(0, 1, &g.cb);
+
+		// With both distance bands disabled every pixel has the environment
+		// values and group zero. Repaint once on a change, including probe exit.
+		const bool uniform = painted_mask && !cb.mask_near[2] && !cb.mask_far[2];
+		const std::array<float, 2> values = { cb.mask_env[0], cb.mask_env[1] };
+		const bool paint = painted_mask && (!uniform || !g.uniform_mask || values != g.uniform_values ||
+			(show_groups && !g.uniform_groups));
+		g.uniform_mask = uniform;
+		g.uniform_groups = uniform && show_groups;
+		g.uniform_values = values;
+
+		const UINT w = cb.sizes[2], h = cb.sizes[3];
+		auto *z = !prepared && f.depth ? g.depth_in->srv : nullptr;
+		auto *mv = !prepared && f.motion ? g.motion_in->srv : nullptr;
+		auto *depth = f.depth ? g.depth.uav : nullptr;
+		auto *motion = f.motion ? g.motion.uav : nullptr;
+		auto *groups = show_groups ? g.groups_uav : nullptr;
+		const bool guides = z || mv || (paint && !prepared);
+		const auto &sdr = unorm_color(g.stage_format) ? g.sdr_unorm : g.sdr;
+		if (!scaled && !f.hdr && guides)
+		{
+			if (paint)
+				dispatch(f.ctx, sdr.frame_mask, { z, mv, source }, { depth, motion, g.proxy.uav, g.mask.uav, groups }, w, h);
+			else
+				dispatch(f.ctx, sdr.frame, { z, mv, source }, { depth, motion, g.proxy.uav }, w, h);
+			return;
+		}
+		auto *pack = f.hdr ? (scaled ? g.pack_work_cs : g.pack_color_cs) : (scaled ? sdr.scaled : sdr.color);
+		dispatch(f.ctx, pack, { source }, { g.proxy.uav }, w, h);
+		if (paint && prepared)
+			dispatch(f.ctx, g.present_mask_cs, { g.depth.srv }, { g.mask.uav, groups }, w, h);
+		else if (paint)
+			dispatch(f.ctx, g.pack_guides_mask_cs, { z, mv }, { depth, motion, g.mask.uav, groups }, w, h);
+		else if (guides)
+			dispatch(f.ctx, g.pack_guides_cs, { z, mv }, { depth, motion }, w, h);
+	}
+
+	void resolve_frame(const forge::nr::frame &f, const resolve_target &target, cb_data &cb,
+		ID3D11ShaderResourceView *model, ID3D11ShaderResourceView *eyes, bool normal_sdr,
+		bool scaled, bool use_edits, bool reproject, unsigned int ran)
+	{
+		auto *ctx = f.ctx;
+		auto &edits = g.edits;
+		const UINT write = edits.read ^ 1;
+		const UINT x = target.direct || target.inplace ? f.x : 0;
+		const UINT y = target.direct || target.inplace ? f.y : 0;
+		// A copied input has local coordinates even when rendering directly
+		// into an offset viewport. Update the origin together with late resets.
+		if (cb.rect[0] != x || cb.rect[1] != y || (cb.encoding[3] && !reproject) || (cb.mask_env[3] && ran <= 1))
+		{
+			cb.rect[0] = x;
+			cb.rect[1] = y;
+			if (!reproject) cb.encoding[3] = 0.0f;
+			if (ran <= 1) cb.mask_env[3] = 0.0f;
+			ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
+		}
+		ID3D11ShaderResourceView *views[] = { g.keep_srv, model, g.proxy.srv,
+			cb.mask_env[2] ? g.groups_srv : nullptr, cb.mask_env[3] ? g.model[1].srv : nullptr, eyes };
+		ID3D11ShaderResourceView *guides[] = { use_edits ? g.depth_in->srv : nullptr, use_edits ? g.motion_in->srv : nullptr,
+			reproject ? edits.edit[edits.read].srv : nullptr, reproject ? edits.depth[edits.read].srv : nullptr };
+		if (target.inplace)
+		{
+			if (use_edits)
+			{
+				ctx->CSSetSamplers(0, 1, &edits.sampler);
+				ctx->CSSetShaderResources(6, ARRAYSIZE(guides), guides);
+				auto *cs = scaled ? edits.inplace_scaled : edits.inplace;
+				dispatch(ctx, cs, views, { target.inplace, edits.edit[write].uav, edits.depth[write].uav }, f.w, f.h);
+				ID3D11ShaderResourceView *empty[ARRAYSIZE(guides)] = {};
+				ctx->CSSetShaderResources(6, ARRAYSIZE(empty), empty);
+			}
+			else
+			{
+				auto *cs = g.inplace_cs;
+				if (scaled && cb.modes[2])
+					cs = !eyes && g.inplace_plain_scaled_cs ? g.inplace_plain_scaled_cs : g.inplace_scaled_cs;
+				dispatch(ctx, cs, views, { target.inplace }, f.w, f.h);
+			}
+		}
+		else
+		{
+			ID3D11RenderTargetView *targets[] = { target.direct ? target.direct : g.output_rtv,
+				edits.edit[write].rtv, edits.depth[write].rtv };
+			auto *ps = g.resolve_ps;
+			if (use_edits)
+			{
+				ps = scaled ? edits.scaled_shader : edits.shader;
+				ctx->PSSetShaderResources(6, ARRAYSIZE(guides), guides);
+				ctx->PSSetSamplers(0, 1, &edits.sampler);
+			}
+			else if (target.rgb)
+			{
+				ps = target.rgb;
+				ctx->OMSetBlendState(g.rgb_only, nullptr, ~0u);
+			}
+			else if (normal_sdr)
+			{
+				if (eyes) ps = scaled ? g.resolve_scaled_ps : g.resolve_native_ps;
+				else ps = scaled ? g.plain_scaled_ps : g.plain_native_ps;
+			}
+			const D3D11_VIEWPORT viewport = { float(x), float(y), float(f.w), float(f.h), 0.0f, 1.0f };
+			ctx->OMSetRenderTargets(use_edits ? ARRAYSIZE(targets) : 1, targets, nullptr);
+			ctx->RSSetState(g.rasterizer);
+			ctx->RSSetViewports(1, &viewport);
+			ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+			ctx->VSSetShader(g.output_vs, nullptr, 0);
+			ctx->PSSetShader(ps, nullptr, 0);
+			ctx->PSSetConstantBuffers(0, 1, &g.cb);
+			ctx->PSSetShaderResources(0, ARRAYSIZE(views), views);
+			ctx->Draw(3, 0);
+			ctx->OMSetRenderTargets(0, nullptr, nullptr);
+			ID3D11ShaderResourceView *empty[ARRAYSIZE(views) + ARRAYSIZE(guides)] = {};
+			ctx->PSSetShaderResources(0, use_edits ? ARRAYSIZE(empty) : ARRAYSIZE(views), empty);
+			if (!target.direct) ctx->CopySubresourceRegion(f.image, 0, f.x, f.y, 0, g.output, 0, nullptr);
+		}
+		if (use_edits)
+		{
+			edits.read = write;
+			edits.passes = ran;
+			edits.inverted = f.depth_inverted;
+		}
 	}
 
 	void write_tuning(Parameter *p, const forge::nr::tuning &t)
@@ -1798,18 +2369,27 @@ namespace
 		return true;
 	}
 
-	void barrier(ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+	struct transitions
 	{
-		if (r == nullptr || from == to)
-			return;
-		D3D12_RESOURCE_BARRIER b = {};
-		b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-		b.Transition.pResource = r;
-		b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-		b.Transition.StateBefore = from;
-		b.Transition.StateAfter = to;
-		g.list->ResourceBarrier(1, &b);
-	}
+		D3D12_RESOURCE_BARRIER batch[6]; // proxy, depth, motion, mask, two model images
+		UINT count = 0;
+
+		void add(ID3D12Resource *r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+		{
+			if (!r || from == to) return;
+			if (count == ARRAYSIZE(batch)) flush();
+			auto &b = batch[count++];
+			b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+			b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+			b.Transition = { r, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to };
+		}
+
+		void flush()
+		{
+			if (count) g.list->ResourceBarrier(count, batch);
+			count = 0;
+		}
+	};
 
 	void read_timing(unsigned int s)
 	{
@@ -1823,9 +2403,7 @@ namespace
 			if (ts[1] > ts[0])
 			{
 				const double ms = 1000.0 * static_cast<double>(ts[1] - ts[0]) / static_cast<double>(g.ts_freq);
-				AcquireSRWLockExclusive(&g.lock);
-				g.st.gpu_ms = g.st.gpu_ms < 0.0 ? ms : g.st.gpu_ms * 0.9 + ms * 0.1;
-				ReleaseSRWLockExclusive(&g.lock);
+				g.gpu_ms = g.gpu_ms < 0.0 ? ms : g.gpu_ms * 0.9 + ms * 0.1;
 			}
 			D3D12_RANGE none = { 0, 0 };
 			g.query_readback->Unmap(0, &none);
@@ -1846,19 +2424,22 @@ namespace
 		set_ui(p, "DLSSNR.Height", wh);
 		set_ui(p, "DLSSNR.DepthInverted", f.depth_inverted ? 1u : 0u);
 		set_ui(p, "DLSSNR.Reset", reset ? 1u : 0u);
-		struct rect { const char *n; unsigned int w, h; };
-		for (const rect &rr : { rect { "Color", ww, wh }, rect { "Output", ww, wh }, rect { "Depth", depth != nullptr ? ww : 0, depth != nullptr ? wh : 0 }, rect { "MVec", mvec != nullptr ? ww : 0, mvec != nullptr ? wh : 0 } })
-		{
-			char k[64];
-			snprintf(k, sizeof(k), "DLSSNR.%sSubrectBaseX", rr.n);
-			set_ui(p, k, 0);
-			snprintf(k, sizeof(k), "DLSSNR.%sSubrectBaseY", rr.n);
-			set_ui(p, k, 0);
-			snprintf(k, sizeof(k), "DLSSNR.%sSubrectWidth", rr.n);
-			set_ui(p, k, rr.w);
-			snprintf(k, sizeof(k), "DLSSNR.%sSubrectHeight", rr.n);
-			set_ui(p, k, rr.h);
-		}
+		set_ui(p, "DLSSNR.ColorSubrectBaseX", 0);
+		set_ui(p, "DLSSNR.ColorSubrectBaseY", 0);
+		set_ui(p, "DLSSNR.ColorSubrectWidth", ww);
+		set_ui(p, "DLSSNR.ColorSubrectHeight", wh);
+		set_ui(p, "DLSSNR.OutputSubrectBaseX", 0);
+		set_ui(p, "DLSSNR.OutputSubrectBaseY", 0);
+		set_ui(p, "DLSSNR.OutputSubrectWidth", ww);
+		set_ui(p, "DLSSNR.OutputSubrectHeight", wh);
+		set_ui(p, "DLSSNR.DepthSubrectBaseX", 0);
+		set_ui(p, "DLSSNR.DepthSubrectBaseY", 0);
+		set_ui(p, "DLSSNR.DepthSubrectWidth", depth ? ww : 0);
+		set_ui(p, "DLSSNR.DepthSubrectHeight", depth ? wh : 0);
+		set_ui(p, "DLSSNR.MVecSubrectBaseX", 0);
+		set_ui(p, "DLSSNR.MVecSubrectBaseY", 0);
+		set_ui(p, "DLSSNR.MVecSubrectWidth", mvec ? ww : 0);
+		set_ui(p, "DLSSNR.MVecSubrectHeight", mvec ? wh : 0);
 		set_f(p, "DLSSNR.MVecScaleX", mv_x);
 		set_f(p, "DLSSNR.MVecScaleY", mv_y);
 	}
@@ -1966,6 +2547,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		ReleaseSRWLockExclusive(&g.lock);
 		g.logged_reason[0] = 0;
 		g.shader_failed = false;
+		g.edits.release();
 	}
 	{
 		AcquireSRWLockShared(&g.lock);
@@ -2036,15 +2618,38 @@ bool forge::nr::run(const frame &in, const config &c)
 	// track its readable footprint separately so a crop also resets history.
 	const auto guide = [](view_set &views, ID3D11Resource *&resource, unsigned int x, unsigned int y,
 		unsigned int w, unsigned int h, const char *name) -> std::array<unsigned int, 4> {
-		if (resource == nullptr || !ensure_view(views, resource, name) || x >= views->w || y >= views->h)
+		if (resource && ensure_view(views, resource, name))
 		{
-			resource = nullptr;
-			return {};
+			const auto area = guide_footprint(x, y, w, h, views->w, views->h);
+			if (area[2]) return area;
 		}
-		return { x, y, (std::min)(w, views->w - x), (std::min)(h, views->h - y) };
+		resource = nullptr;
+		return {};
 	};
-	const auto depth_rect = guide(g.depth_in, f.depth, f.depth_x, f.depth_y, f.guide_w, f.guide_h, "depth");
-	const auto motion_rect = guide(g.motion_in, f.motion, f.motion_x, f.motion_y, f.motion_w, f.motion_h, "motion vectors");
+	// Never cache a D3D11 view of an externally owned model image. Only the
+	// matching Present slot can point at these, on a complete one-to-one grid.
+	const bool borrowed = g_prepared && f.depth == g.depth.t11;
+	const bool compact = borrowed && f.motion && f.motion == g.motion.t11;
+	const auto depth_rect = borrowed ? guide_footprint(0, 0, f.guide_w, f.guide_h, g.depth.w, g.depth.h) :
+		guide(g.depth_in, f.depth, f.depth_x, f.depth_y, f.guide_w, f.guide_h, "depth");
+	const auto motion_rect = compact ? guide_footprint(0, 0, f.motion_w, f.motion_h, g.motion.w, g.motion.h) :
+		guide(g.motion_in, f.motion, f.motion_x, f.motion_y, f.motion_w, f.motion_h, "motion vectors");
+	const auto save_capture = [&]() {
+		auto *slot = g_prepared;
+		if (!save_prepared_guides())
+		{
+			set_reason("could not preserve Present guides before reusing the model images");
+			return false;
+		}
+		if (!borrowed) return true;
+		if (compact)
+		{
+			f.motion = slot->metadata.motion;
+			if (!ensure_view(g.motion_in, f.motion, "saved motion")) return false;
+		}
+		f.depth = slot->metadata.depth;
+		return ensure_view(g.depth_in, f.depth, "saved depth");
+	};
 
 	// Working size of the model. A new size applies after it holds for half a second, so a slider drag rebuilds one time.
 	const ULONGLONG now = GetTickCount64();
@@ -2066,12 +2671,20 @@ bool forge::nr::run(const frame &in, const config &c)
 		wh = g.feature_h;
 		rebuilding = true;
 	}
-	const bool reduced = ww != f.w || wh != f.h;
+	const bool scaled = ww != f.w || wh != f.h;
+	// Check the actual settled work size before retiring or reusing the images.
+	// A different evaluation or a new grid needs the original slot.
+	if (g_prepared && (!borrowed || (f.motion && g_prepared->metadata.motion != f.motion) || g.depth.w != ww || g.depth.h != wh ||
+		c.selected_stage() != stage::present || (c.mask.enabled && !g.present_mask_cs)))
+	{
+		if (!save_capture()) return false;
+	}
 	if (g.feature_w != ww || g.feature_h != wh)
 	{
 		if (g.feature_w != 0 && !wait_idle())
 			return false;
 		release_features();
+		release_model_images();
 		g.feature_w = ww;
 		g.feature_h = wh;
 	}
@@ -2084,7 +2697,7 @@ bool forge::nr::run(const frame &in, const config &c)
 	const tuning first = c.resolve(0);
 	const bool estimate = c.show_automask && first.auto_mask && first.intensity > 0.0f && (!mask_on || blend != 0);
 	const auto want_tuning = [&](unsigned int i) {
-		tuning t = c.resolve(estimate ? 0 : i);
+		tuning t = i == 0 || estimate ? first : c.resolve(i);
 		if (estimate && i == 1)
 		{
 			const float skin = t.skin < 0.0f ? t.structure : t.skin;
@@ -2096,20 +2709,24 @@ bool forge::nr::run(const frame &in, const config &c)
 	// Features: pass 1 always, and at most one more pass feature for each frame. A creation value applies after it
 	// holds for half a second.
 	const unsigned int want = estimate ? 2 : c.pass_count();
+	// Retire the unused tail and any associated images under one drain.
+	const bool drop_second = want == 1 && g.model[1].t11;
+	const bool drop_mask = !mask_on && g.mask.t11;
+	bool retire = drop_second || drop_mask;
+	for (unsigned int i = want; !retire && i < max_passes; ++i)
+		retire = g.pass[i].handle != nullptr;
+	if (retire)
+	{
+		if (!wait_idle()) return false;
+		for (unsigned int i = want; i < max_passes; ++i)
+			if (g.pass[i].handle) release_pass(i);
+		if (drop_second) release_shared_tex(g.model[1]);
+		if (drop_mask) release_shared_tex(g.mask);
+	}
 	bool created_this_frame = false;
-	for (unsigned int i = 0; i < max_passes; ++i)
+	for (unsigned int i = 0; i < want; ++i)
 	{
 		pass_feature &p = g.pass[i];
-		if (i >= want)
-		{
-			if (p.handle != nullptr)
-			{
-				if (!wait_idle())
-					return false;
-				release_pass(i);
-			}
-			continue;
-		}
 		const tuning t = want_tuning(i);
 		if (!g.probe && t.preset != p.pending.preset)
 			p.pending_since = now;
@@ -2153,15 +2770,9 @@ bool forge::nr::run(const frame &in, const config &c)
 		(f.depth != nullptr && !ensure_shared(g.depth, ww, wh, DXGI_FORMAT_R32_FLOAT, "depth")) ||
 		(f.motion != nullptr && !ensure_shared(g.motion, ww, wh, motion_format, "motion vector")) ||
 		(mask_on && !ensure_shared(g.mask, mw, mh, mf, "control mask")) ||
-		(show_groups && !ensure_groups(ww, wh)) ||
-		!ensure_keep(f.w, f.h, image_desc.Format))
+		(show_groups && !ensure_groups(ww, wh)))
 		return false;
-	if (!mask_on && g.mask.t11 != nullptr)
-	{
-		if (!wait_idle())
-			return false;
-		release_shared_tex(g.mask);
-	}
+	if (!show_groups && g.groups) release_groups();
 	if (mask_on && !g.mask_logged)
 	{
 		g.mask_logged = true;
@@ -2170,16 +2781,10 @@ bool forge::nr::run(const frame &in, const config &c)
 	if (!mask_on)
 		g.mask_logged = false;
 
-	ID3D11DeviceContext4 *ctx4 = nullptr;
-	if (!g.v.on && FAILED(f.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void **>(&ctx4))))
-	{
-		fail("the game's context has no fence support");
-		return false;
-	}
-
-	// 1. Game context: the frame, depth and vectors into the shared textures, then the mask from them
+	// 1. Game context: pack the frame, depth, vectors and optional painted mask.
 	cb_data cb;
 	fill_cb(cb, f, c, ww, wh, show_groups, preview);
+	cb.set_guide_limits(depth_rect[2], depth_rect[3], motion_rect[2], motion_rect[3]);
 	history_key key;
 	key.source = reinterpret_cast<uintptr_t>(f.source);
 	key.context = reinterpret_cast<uintptr_t>(f.ctx);
@@ -2232,6 +2837,32 @@ bool forge::nr::run(const frame &in, const config &c)
 			++logs;
 		}
 	}
+	// Keep edit history in stage pixels, independent of model size. Previews
+	// and side-by-side remap the image; wipe and eye protection follow the edit.
+	auto &edits = g.edits;
+	set_stage(f, image_desc.Format, key.position);
+	const bool pointwise = !f.hdr && c.apply && !c.debug_view && c.compare != 1 && !estimate && !show_groups && !c.show_eyes;
+	const bool track_edits = pointwise && c.stabilize && key.position == stage::after_upscaling &&
+		f.motion && f.depth && !rebuilding && passes == want;
+	if (!track_edits && edits.width) edits.release();
+	const bool edit_targets = track_edits && edits.ensure(g.dev11, f.w, f.h, g.typed_stage && (image_desc.BindFlags & D3D11_BIND_UNORDERED_ACCESS));
+	if (edit_targets && !chain_reset && edits.passes == passes && edits.inverted == f.depth_inverted &&
+		present == g.history_present + 1)
+		cb.encoding[3] = 1.0f;
+
+	// Even the sign of a zero correction can affect the packed RG16F bytes.
+	if (g_prepared && f.motion && std::memcmp(g_prepared->correction, cb.motion_map + 2, sizeof(g_prepared->correction)))
+	{
+		if (!save_capture()) return false;
+	}
+	resolve_target target;
+	if (!target.prepare(f, image_desc, cb, pointwise, eyes != nullptr, edit_targets)) return false;
+	ID3D11DeviceContext4 *ctx4 = nullptr;
+	if (!g.v.on && FAILED(f.ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void **>(&ctx4))))
+	{
+		fail("the game's context has no fence support");
+		return false;
+	}
 	cs_state saved;
 	if (!saved.save(f.ctx))
 	{
@@ -2239,14 +2870,18 @@ bool forge::nr::run(const frame &in, const config &c)
 		set_reason("DLSS 5 requires a D3D11.1 immediate context");
 		return false;
 	}
-	const D3D11_BOX source_box = { f.x, f.y, 0, f.x + f.w, f.y + f.h, 1 };
-	f.ctx->CopySubresourceRegion(g.keep, 0, 0, 0, 0, f.image, 0, &source_box);
-	f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
-	f.ctx->CSSetConstantBuffers(0, 1, &g.cb);
-	dispatch(f.ctx, reduced ? g.pack_work_cs : g.pack_color_cs, { g.keep_srv }, { { 0, g.proxy.uav } }, ww, wh);
-	if (f.depth != nullptr || f.motion != nullptr)
-		dispatch(f.ctx, g.pack_guides_cs, { f.depth != nullptr ? g.depth_in->srv : nullptr, f.motion != nullptr ? g.motion_in->srv : nullptr },
-			{ { 0, f.depth != nullptr ? g.depth.uav : nullptr }, { 1, f.motion != nullptr ? g.motion.uav : nullptr } }, ww, wh);
+	const bool prepared = std::exchange(g_prepared, nullptr) != nullptr;
+	// Let short runs of overlapping captures or late resets reuse their spill
+	// images. Once 32 consecutive frames need neither slot, retire the spares.
+	if (!prepared || !compact || g_captures[0].ready || g_captures[1].ready)
+		g.compact_frames = 0;
+	else if (g.compact_frames < 32 && ++g.compact_frames == 32)
+		for (auto &slot : g_captures)
+		{
+			slot.depth.release();
+			slot.motion.release();
+		}
+	pack_frame(f, target, cb, scaled, mask_on && !probe_mask, show_groups, prepared);
 	// Frame log probe: image a (aw, ah) against image b (bw, bh), both starting at (0, 0)
 	const bool logging = g.frame_log && g.stats_cs != nullptr && ensure_stats();
 	// near_depth restricts the probe to the near band of the developer mask (the character in third person and gpose)
@@ -2258,17 +2893,12 @@ bool forge::nr::run(const frame &in, const config &c)
 			{ static_cast<float>(f.w), static_cast<float>(f.h), cb.mask_near[3], cb.mask_depth[1] } };
 		f.ctx->UpdateSubresource(g.stats_cb, 0, nullptr, &params, 0, 0);
 		f.ctx->CSSetConstantBuffers(1, 1, &g.stats_cb);
-		dispatch(f.ctx, g.stats_cs, { a, b, near_depth }, { { 0, g.stats_uav } }, 1, 1);
+		dispatch(f.ctx, g.stats_cs, { a, b, near_depth }, { g.stats_uav }, 1, 1);
 	};
 	if (logging)
 		probe(row_motion, f.motion != nullptr ? g.motion.srv : nullptr, ww, wh, nullptr, 1, 1, false, true);
-	if (mask_on && probe_mask)
-	{
-		if (g.probe_dirty)
-			upload_probe_mask(f.ctx);
-	}
-	else if (mask_on)
-		dispatch(f.ctx, g.pack_mask_cs, { f.depth != nullptr ? g.depth.srv : nullptr }, { { 0, g.mask.uav }, { 1, show_groups ? g.groups_uav : nullptr } }, ww, wh);
+	if (probe_mask && g.probe_dirty)
+		upload_probe_mask(f.ctx);
 	uint64_t packed = 0;
 	if (ctx4 != nullptr)
 	{
@@ -2290,17 +2920,18 @@ bool forge::nr::run(const frame &in, const config &c)
 	uint64_t evaluated = 0;
 	const auto run_pass = [&](unsigned int i, void *input_res, void *depth_res, void *motion_res, void *output_res, void *mask_res, auto &&eval_fn) -> bool {
 		pass_feature &pf = g.pass[i];
-		const tuning active = evaluate_tuning(pf.built, want_tuning(i));
+		const tuning active = evaluate_tuning(pf.built, pf.pending);
+		const bool changed = output_changed(pf.evaluated, active);
 		const bool pass_reset = chain_reset || pf.reset;
 		reset_bits |= pf.reset ? 16u : 0u;
 		write_pass_params(g.params, input_res, depth_res, motion_res, output_res, ww, wh, f, pass_reset, mv_x, mv_y);
 		write_mask_params(g.params, mask_res, mw, mh, blend);
 		write_tuning(g.params, active);
-		reset_bits |= output_changed(pf.evaluated, active) ? 32u : 0u;
+		reset_bits |= changed ? 32u : 0u;
 		r = eval_fn(pf.handle);
 		if (!succeeded(r))
 			return false;
-		chain_reset = chain_reset || (!estimate && (pf.reset || output_changed(pf.evaluated, active)));
+		chain_reset = chain_reset || (!estimate && (pf.reset || changed));
 		pf.evaluated = active;
 		pf.reset = false;
 		ran = i + 1;
@@ -2308,7 +2939,12 @@ bool forge::nr::run(const frame &in, const config &c)
 	};
 	if (g.v.on)
 	{
-		// Vulkan: a command buffer on DXVK's queue, behind what the game context recorded so far
+		// Let DXVK submit the pack while we record NGX. The interop flush in
+		// vk_submit still guarantees ordering even if DXVK ignores Flush().
+		LARGE_INTEGER start, sent;
+		QueryPerformanceCounter(&start);
+		f.ctx->Flush();
+		QueryPerformanceCounter(&sent);
 		const unsigned int s = g.slot;
 		if (!vk_slot_ready(s, 5000))
 		{
@@ -2346,7 +2982,7 @@ bool forge::nr::run(const frame &in, const config &c)
 		vk_memory_barrier(cmd);
 		g.v.end(cmd);
 		g.slot = (s + 1) % ring;
-		if (!vk_submit(s))
+		if (!vk_submit(s, sent.QuadPart - start.QuadPart))
 		{
 			fail("the submission to DXVK's queue failed");
 			return false;
@@ -2370,11 +3006,15 @@ bool forge::nr::run(const frame &in, const config &c)
 		constexpr D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 		constexpr D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 		D3D12_RESOURCE_STATES model_state[2] = { common, common };
-		barrier(g.proxy.t12, common, read);
-		barrier(g.depth.t12, common, read);
-		barrier(g.motion.t12, common, read);
-		if (mask_on)
-			barrier(g.mask.t12, common, read);
+		transitions barriers;
+		const auto inputs = [&](D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+			barriers.add(g.proxy.t12, from, to);
+			if (f.depth) barriers.add(g.depth.t12, from, to);
+			if (f.motion) barriers.add(g.motion.t12, from, to);
+			if (mask_on) barriers.add(g.mask.t12, from, to);
+		};
+		inputs(common, read);
+		barriers.flush();
 		const bool have_queries = g.queries != nullptr && g.query_readback != nullptr;
 		if (have_queries)
 			g.list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s);
@@ -2385,10 +3025,11 @@ bool forge::nr::run(const frame &in, const config &c)
 			ID3D12Resource *input = chained ? g.model[out ^ 1].t12 : g.proxy.t12;
 			if (chained)
 			{
-				barrier(g.model[out ^ 1].t12, model_state[out ^ 1], read);
+				barriers.add(g.model[out ^ 1].t12, model_state[out ^ 1], read);
 				model_state[out ^ 1] = read;
 			}
-			barrier(g.model[out].t12, model_state[out], write);
+			barriers.add(g.model[out].t12, model_state[out], write);
+			barriers.flush();
 			model_state[out] = write;
 			if (!run_pass(i, input, f.depth != nullptr ? g.depth.t12 : nullptr, f.motion != nullptr ? g.motion.t12 : nullptr,
 				g.model[out].t12, mask_on ? static_cast<void *>(g.mask.t12) : nullptr,
@@ -2400,14 +3041,10 @@ bool forge::nr::run(const frame &in, const config &c)
 			g.list->EndQuery(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s + 1);
 			g.list->ResolveQueryData(g.queries, D3D12_QUERY_TYPE_TIMESTAMP, 2 * s, 2, g.query_readback, sizeof(uint64_t) * 2 * s);
 		}
-		barrier(g.proxy.t12, read, common);
-		barrier(g.depth.t12, read, common);
-		barrier(g.motion.t12, read, common);
-		if (mask_on)
-			barrier(g.mask.t12, read, common);
-		barrier(g.model[0].t12, model_state[0], common);
-		if (g.model[1].t12 != nullptr)
-			barrier(g.model[1].t12, model_state[1], common);
+		inputs(read, common);
+		barriers.add(g.model[0].t12, model_state[0], common);
+		barriers.add(g.model[1].t12, model_state[1], common);
+		barriers.flush();
 		g.list->Close();
 		evaluated = submit(packed);
 		if (evaluated == 0)
@@ -2433,32 +3070,14 @@ bool forge::nr::run(const frame &in, const config &c)
 			return false;
 		}
 	}
+	// A pass rebuild, weight update or tuning change can invalidate the edit
+	// during submission. Never seed the next frame from a partial chain.
+	const bool use_edits = edit_targets && ran == passes;
+	const bool reproject = use_edits && !reset_bits && cb.encoding[3] != 0.0f;
 	if (logging && ran > 0)
 		probe(row_chain, g.proxy.srv, ww, wh, g.model[final_out].srv, ww, wh, true, false);
-	if (ran > 0)
-	{
-		if (cb.mask_env[3] != 0.0f && ran <= 1)
-		{
-			cb.mask_env[3] = 0.0f;
-			f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
-		}
-		ID3D11ShaderResourceView *views[] = { g.keep_srv, g.model[final_out].srv, g.proxy.srv,
-			show_groups ? g.groups_srv : nullptr, estimate && ran > 1 ? g.model[1].srv : nullptr, eyes };
-		const D3D11_VIEWPORT viewport = { 0.0f, 0.0f, static_cast<float>(f.w), static_cast<float>(f.h), 0.0f, 1.0f };
-		f.ctx->OMSetRenderTargets(1, &g.output_rtv, nullptr);
-		f.ctx->RSSetState(g.rasterizer);
-		f.ctx->RSSetViewports(1, &viewport);
-		f.ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-		f.ctx->VSSetShader(g.output_vs, nullptr, 0);
-		f.ctx->PSSetShader(g.resolve_ps, nullptr, 0);
-		f.ctx->PSSetConstantBuffers(0, 1, &g.cb);
-		f.ctx->PSSetShaderResources(0, ARRAYSIZE(views), views);
-		f.ctx->Draw(3, 0);
-		f.ctx->OMSetRenderTargets(0, nullptr, nullptr);
-		ID3D11ShaderResourceView *empty[ARRAYSIZE(views)] = {};
-		f.ctx->PSSetShaderResources(0, ARRAYSIZE(empty), empty);
-		f.ctx->CopySubresourceRegion(f.image, 0, f.x, f.y, 0, g.output, 0, nullptr);
-	}
+	if (ran > 0 && !target.skip)
+		resolve_frame(f, target, cb, g.model[final_out].srv, eyes, pointwise && !c.compare, scaled, use_edits, reproject, ran);
 	if (logging && ran > 0)
 	{
 		probe(row_frame, g.keep_srv, f.w, f.h, g.output_srv, f.w, f.h, cb.modes[0] != 0, false);
@@ -2502,9 +3121,12 @@ bool forge::nr::run(const frame &in, const config &c)
 	g.st.hdr = f.hdr;
 	g.st.position = c.selected_stage();
 	g.st.temporal = f.motion != nullptr;
+	g.st.stabilizing = use_edits;
+	g.st.reprojecting = reproject;
 	g.st.eye_issue = eye_issue;
 	g.st.reset_bits = reset_bits;
 	g.st.mask = mask_on;
+	g.st.gpu_ms = g.gpu_ms;
 	g.st.sync_ms = g.v.on ? g.v.sync_ms : -1.0;
 	if (ran > 0)
 		g.st.frames++;
@@ -2527,7 +3149,11 @@ void forge::nr::capture_present(const frame &f)
 {
 	present_capture &g_capture = g_captures[g_capture_next];
 	g_capture_next ^= 1;
+	present_capture &previous = g_captures[g_capture_next];
+	// Allocate the second pair of guides only if two frames actually overlap.
+	if (!g_capture.device && !previous.ready) std::swap(g_capture, previous);
 	g_capture.ready = false;
+	if (g_prepared && !g_prepared->ready) g_prepared = nullptr;
 	if (f.ctx == nullptr) return;
 	ID3D11Device *device = nullptr;
 	f.ctx->GetDevice(&device);
@@ -2539,36 +3165,122 @@ void forge::nr::capture_present(const frame &f)
 	}
 	else
 		device->Release();
-	const auto copy = [&](ID3D11Resource *source, ID3D11Texture2D *&target) {
-		if (source == nullptr) return false;
+	const auto describe = [](ID3D11Resource *source) {
+		D3D11_TEXTURE2D_DESC desc = {};
 		ID3D11Texture2D *texture = nullptr;
-		if (FAILED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture)))) return false;
-		D3D11_TEXTURE2D_DESC desc = {}, old = {};
-		texture->GetDesc(&desc);
-		texture->Release();
-		if (desc.SampleDesc.Count != 1) return false;
+		if (source && SUCCEEDED(source->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&texture))))
+		{
+			texture->GetDesc(&desc);
+			texture->Release();
+		}
+		return desc;
+	};
+	const auto depth = describe(f.depth), motion = describe(f.motion);
+	const UINT mw = f.motion_w ? f.motion_w : f.guide_w, mh = f.motion_h ? f.motion_h : f.guide_h;
+	const auto z = guide_footprint(f.depth_x, f.depth_y, f.guide_w, f.guide_h, depth.Width, depth.Height);
+	const auto mv = guide_footprint(f.motion_x, f.motion_y, mw, mh, motion.Width, motion.Height);
+	const auto copy = [&](ID3D11Resource *source, capture_surface &target, D3D11_TEXTURE2D_DESC desc, const auto &area) {
+		if (desc.SampleDesc.Count != 1 || !area[2]) return false;
+		// Depth-stencil subresources require a whole copy. Restrict partial
+		// copies to ordinary, uncompressed guide formats with texel addressing.
+		const bool crop = !(desc.BindFlags & D3D11_BIND_DEPTH_STENCIL) &&
+			(area[2] != desc.Width || area[3] != desc.Height) &&
+			(desc.Format == DXGI_FORMAT_R16G16_FLOAT || desc.Format == DXGI_FORMAT_R16G16_TYPELESS ||
+			 desc.Format == DXGI_FORMAT_R32G32_FLOAT || desc.Format == DXGI_FORMAT_R32G32_TYPELESS ||
+			 desc.Format == DXGI_FORMAT_R32_FLOAT || desc.Format == DXGI_FORMAT_R16_FLOAT || desc.Format == DXGI_FORMAT_R16_UNORM);
 		if (desc.Format == DXGI_FORMAT_D32_FLOAT) desc.Format = DXGI_FORMAT_R32_TYPELESS;
 		if (desc.Format == DXGI_FORMAT_D24_UNORM_S8_UINT) desc.Format = DXGI_FORMAT_R24G8_TYPELESS;
 		if (desc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) desc.Format = DXGI_FORMAT_R32G8X24_TYPELESS;
 		if (desc.Format == DXGI_FORMAT_D16_UNORM) desc.Format = DXGI_FORMAT_R16_TYPELESS;
-		if (target != nullptr) target->GetDesc(&old);
-		if (target == nullptr || old.Width != desc.Width || old.Height != desc.Height || old.Format != desc.Format)
+		if (!target.ensure(g_capture.device, desc, false)) return false;
+		if (crop)
 		{
-			safe_release(target);
-			desc.MipLevels = desc.ArraySize = 1;
-			desc.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-			desc.Usage = D3D11_USAGE_DEFAULT;
-			desc.CPUAccessFlags = desc.MiscFlags = 0;
-			if (FAILED(g_capture.device->CreateTexture2D(&desc, nullptr, &target))) return false;
+			// Retain the origin and full allocation. All reads clamp to this box.
+			const UINT x = area[0], y = area[1];
+			const D3D11_BOX box = { x, y, 0, x + area[2], y + area[3], 1 };
+			f.ctx->CopySubresourceRegion(target.image, 0, x, y, 0, source, 0, &box);
 		}
-		f.ctx->CopySubresourceRegion(target, 0, 0, 0, 0, source, 0, nullptr);
+		else
+			f.ctx->CopySubresourceRegion(target.image, 0, 0, 0, 0, source, 0, nullptr);
+		return true;
+	};
+	// FFXIV's D24S8 is shader-readable. Read just the active depth rectangle,
+	// with the same normalized view as the regular packer. Stencil stays put.
+	const auto capture_depth = [&]() {
+		if (!g.capture_cs || g.st.failed || g_capture.device != g.dev11 || f.ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE ||
+			!z[2] || depth.Format != DXGI_FORMAT_R24G8_TYPELESS || depth.ArraySize != 1 || depth.SampleDesc.Count != 1 ||
+			!(depth.BindFlags & D3D11_BIND_SHADER_RESOURCE) || !ensure_view(g.depth_in, f.depth, "scene depth")) return false;
+		const UINT w = z[2], h = z[3];
+		const float jx = motion_to_uv(f.jitter_x, f.render_w ? f.render_w : mw);
+		const float jy = motion_to_uv(f.jitter_y, f.render_h ? f.render_h : mh);
+		// With a frame in front of this one the model images belong to it.
+		// Use a private snapshot here to avoid copying them back every frame.
+		const bool native = !previous.ready && g.depth.t11 && g.depth.w == w && g.depth.h == h &&
+			!f.depth_x && !f.depth_y && w == f.guide_w && h == f.guide_h &&
+			std::isfinite(f.jitter_x) && std::isfinite(f.jitter_y) && identity_guide_axis(w, jx) && identity_guide_axis(h, jy);
+		const bool vectors = native && g.motion.t11 && g.motion.w == w && g.motion.h == h &&
+			mw == w && mh == h && !f.motion_x && !f.motion_y && mv[2] == w && mv[3] == h &&
+			motion.Format == motion_format && motion.ArraySize == 1 && motion.SampleDesc.Count == 1 &&
+			(motion.BindFlags & D3D11_BIND_SHADER_RESOURCE) && std::isfinite(f.mv_scale_x) && std::isfinite(f.mv_scale_y) &&
+			ensure_view(g.motion_in, f.motion, "scene motion");
+		// With unit vector scale and no baked jitter, the packed motion plus two
+		// sign bits per texel can reproduce every late correction. Other grids
+		// and scales keep raw RG16F in the slot, including jittered inputs.
+		bool compact = vectors && !f.motion_jittered && f.mv_scale_x == float(mw) && f.mv_scale_y == float(mh) && g.spill_cs;
+		if (compact && !g.motion_signs.uav && !g.motion_signs.create(g.dev11, w, h, DXGI_FORMAT_R8_UINT, true, false))
+		{
+			g.motion_signs.release();
+			compact = false;
+		}
+		if (vectors && !compact && !g_capture.motion.ensure(g.dev11, motion, true)) return false;
+		if (compact && g_capture.motion.image && !g_capture.motion.uav) g_capture.motion.release();
+		const bool prepare = native && (vectors || !f.motion);
+		if (!prepare)
+		{
+			auto desc = depth;
+			desc.Format = DXGI_FORMAT_R32_FLOAT;
+			if (!g_capture.depth.ensure(g.dev11, desc, true)) return false;
+		}
+		else if (g_capture.depth.image && !g_capture.depth.uav)
+			g_capture.depth.release(); // retire the startup copy
+		cs_state saved;
+		if (!saved.save(f.ctx)) return false;
+		cb_data cb = {};
+		cb.guides[0] = z[0]; cb.guides[1] = z[1];
+		cb.sizes[0] = w; cb.sizes[1] = h;
+		if (vectors)
+		{
+			cb.motion_size[2] = 1;
+			cb.motion_size[3] = compact;
+			cb.encoding[1] = motion_to_uv(f.mv_scale_x, mw);
+			cb.encoding[2] = motion_to_uv(f.mv_scale_y, mh);
+			if (g.history_valid && !f.reset)
+			{
+				cb.motion_map[2] = motion_jitter_offset(stage::present, f.motion_jittered, jx, g.history_jitter[0]);
+				cb.motion_map[3] = motion_jitter_offset(stage::present, f.motion_jittered, jy, g.history_jitter[1]);
+			}
+			std::memcpy(g_capture.correction, cb.motion_map + 2, sizeof(g_capture.correction));
+		}
+		f.ctx->UpdateSubresource(g.cb, 0, nullptr, &cb, 0, 0);
+		f.ctx->CSSetConstantBuffers(0, 1, &g.cb);
+		dispatch(f.ctx, g.capture_cs, { g.depth_in->srv, vectors ? g.motion_in->srv : nullptr },
+			{ prepare ? g.depth.uav : g_capture.depth.uav, vectors ? g.motion.uav : nullptr,
+				vectors && !compact ? g_capture.motion.uav : nullptr, compact ? g.motion_signs.uav : nullptr }, w, h);
+		if (prepare)
+		{
+			g_prepared = &g_capture;
+			g_capture.metadata.motion = compact ? g.motion.t11 : (vectors ? g_capture.motion.image : nullptr);
+		}
 		return true;
 	};
 	g_capture.metadata = f;
 	g_capture.metadata.image = nullptr;
 	g_capture.metadata.ctx = nullptr;
-	g_capture.metadata.depth = copy(f.depth, g_capture.depth) ? g_capture.depth : nullptr;
-	g_capture.metadata.motion = copy(f.motion, g_capture.motion) ? g_capture.motion : nullptr;
+	const bool have_depth = capture_depth() || copy(f.depth, g_capture.depth, depth, z);
+	const bool prepared = g_prepared == &g_capture;
+	g_capture.metadata.depth = prepared ? g.depth.t11 : (have_depth ? g_capture.depth.image : nullptr);
+	if (!prepared)
+		g_capture.metadata.motion = copy(f.motion, g_capture.motion, motion, mv) ? g_capture.motion.image : nullptr;
 	g_capture.serial = g_present.load(std::memory_order_relaxed);
 	g_capture.ready = true;
 }
@@ -2614,6 +3326,7 @@ void forge::nr::invalidate(uint64_t serial)
 	for (present_capture &slot : g_captures)
 		if (serial == 0 || slot.metadata.serial == serial)
 			slot.ready = false;
+	if (g_prepared && !g_prepared->ready) g_prepared = nullptr;
 }
 
 void forge::nr::end_frame()
@@ -2631,7 +3344,7 @@ void forge::nr::release()
 	if (!release_resources())
 		return;
 	AcquireSRWLockExclusive(&g.lock);
-	g.st.active = false;
+	g.st.active = g.st.stabilizing = g.st.reprojecting = false;
 	g.st.passes = 0;
 	ReleaseSRWLockExclusive(&g.lock);
 	FORGE_LOG("DLSS NR: model and textures released; bridge device kept");
@@ -2647,7 +3360,7 @@ void forge::nr::detach()
 	if (!detach_d3d11())
 		return;
 	AcquireSRWLockExclusive(&g.lock);
-	g.st.active = false;
+	g.st.active = g.st.stabilizing = g.st.reprojecting = false;
 	g.st.passes = 0;
 	ReleaseSRWLockExclusive(&g.lock);
 	FORGE_LOG("DLSS NR: detached from the game's D3D11 device; bridge device kept");

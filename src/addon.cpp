@@ -130,6 +130,7 @@ namespace
 		c.position = static_cast<forge::nr::stage>(read_int("NRStage", static_cast<int>(c.position)));
 		c.position = c.selected_stage();
 		c.temporal = read_int("NRTemporal", c.temporal ? 1 : 0) != 0;
+		c.stabilize = read_int("NRStabilize", c.stabilize ? 1 : 0) != 0;
 		const char *backend = getenv("FORGE_NR_BACKEND");
 		c.device = backend != nullptr && _stricmp(backend, "d3d12") == 0 ? 1 : 0;
 		c.passes = static_cast<unsigned int>(read_int("NRPasses", static_cast<int>(c.passes)));
@@ -190,6 +191,7 @@ namespace
 		reshade::set_config_value(nullptr, section, "NREnabled", c.enabled ? 1 : 0);
 		reshade::set_config_value(nullptr, section, "NRStage", static_cast<int>(c.selected_stage()));
 		reshade::set_config_value(nullptr, section, "NRTemporal", c.temporal ? 1 : 0);
+		reshade::set_config_value(nullptr, section, "NRStabilize", c.stabilize ? 1 : 0);
 		reshade::set_config_value(nullptr, section, "NRPasses", static_cast<int>(c.passes));
 		reshade::set_config_value(nullptr, section, "NRUnlockPasses", c.unlock_passes ? 1 : 0);
 		const forge::nr::profile &b = c.pass[0];
@@ -791,6 +793,16 @@ namespace
 		if (ImGui::TreeNode("Input and resolution"))
 		{
 			changed |= ImGui::Checkbox("Motion-guided history", &c.temporal);
+			changed |= ImGui::Checkbox("Stabilize neural edits", &c.stabilize);
+			ImGui::SetItemTooltip("Reduces flicker after upscaling. Requires SDR, motion-guided history and depth.\n"
+				"Adds about 95 MiB at 4K. May soften moving details. Paused in side-by-side and inspection views.");
+			if (c.stabilize)
+			{
+				if (c.selected_stage() != forge::nr::stage::after_upscaling || !c.temporal)
+					ImGui::TextDisabled("Requires After upscaling and Motion-guided history");
+				else if (st.active)
+					ImGui::TextDisabled("Edit stabilization: %s", st.reprojecting ? "active" : st.stabilizing ? "starting" : "paused");
+			}
 			if (st.hdr)
 			{
 				ImGui::SetNextItemWidth(nr_width);
@@ -1448,8 +1460,8 @@ namespace
 			s.enabled, static_cast<int>(s.lock), s.render_scale, ngx::preset_letter(s.preset), static_cast<int>(s.exposure),
 			s.desktop_w, s.desktop_h, s.indicator);
 		const forge::nr::tuning t = s.nr.resolve(0);
-		FORGE_LOG("DLSS 5: on=%d stage=%d temporal=%d passes=%u network=%u model=%c intensity=%.2f structure=%.2f tone=%.2f automask=%d character=%.2f resolution=%.0f%% mask=%d blend=%d",
-			s.nr.enabled, static_cast<int>(s.nr.selected_stage()), s.nr.temporal, s.nr.pass_count(), t.preset, 'A' + static_cast<char>(t.style),
+		FORGE_LOG("DLSS 5: on=%d stage=%d temporal=%d stabilize=%d passes=%u network=%u model=%c intensity=%.2f structure=%.2f tone=%.2f automask=%d character=%.2f resolution=%.0f%% mask=%d blend=%d",
+			s.nr.enabled, static_cast<int>(s.nr.selected_stage()), s.nr.temporal, s.nr.stabilize, s.nr.pass_count(), t.preset, 'A' + static_cast<char>(t.style),
 			t.intensity, t.structure, t.tone, t.auto_mask, t.skin, s.nr.work_scale * 100.0f, s.nr.mask.enabled, s.nr.mask.blend);
 
 		forge::ngx_hook::install(GetModuleHandleW(nullptr));
@@ -1544,7 +1556,22 @@ namespace
 	// FFXIV's UI pixel shaders by the CRC32 of their bytecode, the numbers REST's FFXIV configuration and FFXIVRender use
 	// for the UI pass. The game draws the UI after its scene, post-processing and REST's pre-UI effects.
 	constexpr uint32_t ui_shader_crcs[] = { 3865947726u, 2966694105u, 3759127293u, 1898885941u, 4076256744u, 3915247300u, 1823062889u };
-	std::atomic<uint64_t> g_ui_shaders[32] = {}; // pipeline handles of those shaders, read without a lock on every draw
+	std::atomic<uint64_t> g_ui_shaders[32] = {}; // exact pipeline handles, read without a lock
+
+	// Writers count distinct handles under g_shader_lock. Only an empty bucket rules out a match;
+	// collisions still go through the full handle lookup. Mix the aligned D3D11 pointers into the high bits.
+	SRWLOCK g_shader_lock = SRWLOCK_INIT;
+	struct shader_bucket
+	{
+		std::atomic<size_t> iris { 0 }, ui { 0 };
+	};
+	constexpr unsigned shader_bucket_bits = 8;
+	shader_bucket g_shader_buckets[1u << shader_bucket_bits];
+
+	shader_bucket &bucket_for(uint64_t handle)
+	{
+		return g_shader_buckets[(handle * 0x9E3779B97F4A7C15ull) >> (64 - shader_bucket_bits)];
+	}
 
 	uint32_t crc32(const void *data, size_t size)
 	{
@@ -1567,7 +1594,7 @@ namespace
 
 	bool is_ui_shader(uint64_t handle)
 	{
-		if (handle == 0)
+		if (!handle || !bucket_for(handle).ui.load(std::memory_order_acquire))
 			return false;
 		for (const std::atomic<uint64_t> &slot : g_ui_shaders)
 			if (slot.load(std::memory_order_relaxed) == handle)
@@ -1580,17 +1607,17 @@ namespace
 	// the game then draws its UI over the result. Frames without a UI draw keep the Present stage in the present callback.
 	std::atomic<reshade::api::command_list *> g_immediate { nullptr }; // the game's immediate context (ReShade's command list)
 	using forge::nr::eye_layout;
-	SRWLOCK g_iris_lock = SRWLOCK_INIT;
 	std::unordered_map<uint64_t, eye_layout> g_iris_shaders;
 	std::atomic<eye_layout> g_imm_iris { eye_layout::none };
 
 	eye_layout iris_layout(uint64_t handle)
 	{
-		if (!handle || !forge::eye_tracking_enabled()) return eye_layout::none;
-		AcquireSRWLockShared(&g_iris_lock);
+		if (!handle || !bucket_for(handle).iris.load(std::memory_order_acquire) || !forge::eye_tracking_enabled())
+			return eye_layout::none;
+		AcquireSRWLockShared(&g_shader_lock);
 		const auto it = g_iris_shaders.find(handle);
 		const auto layout = it == g_iris_shaders.end() ? eye_layout::none : it->second;
-		ReleaseSRWLockShared(&g_iris_lock);
+		ReleaseSRWLockShared(&g_shader_lock);
 		return layout;
 	}
 
@@ -1680,6 +1707,13 @@ namespace
 			return;
 		const uint64_t rtv = count != 0 && rtvs != nullptr ? rtvs[0].handle : 0;
 		if (rtv == 0 || !g_before_ui_armed.load(std::memory_order_relaxed) || GetCurrentThreadId() != forge::ngx_hook::evaluate_thread())
+			return;
+		// Republish even a duplicate with release ordering, without restoring a mark Present consumed.
+		// If Present wins the exchange or the evaluation advances, resolve the view as usual.
+		uint64_t marked = g_bb_frame.load(std::memory_order_relaxed);
+		if (marked != 0 && marked == forge::ngx_hook::evaluation_serial() &&
+			g_bb_frame.compare_exchange_strong(marked, marked, std::memory_order_acq_rel, std::memory_order_relaxed) &&
+			marked == forge::ngx_hook::evaluation_serial())
 			return;
 		ID3D11Resource *resource = nullptr;
 		reinterpret_cast<ID3D11RenderTargetView *>(rtv)->GetResource(&resource);
@@ -1970,6 +2004,7 @@ namespace
 			else if (key == "stage" && (value == "before" || value == "after" || value == "present"))
 				s.nr.position = value == "before" ? forge::nr::stage::before_upscaling : value == "present" ? forge::nr::stage::present : forge::nr::stage::after_upscaling;
 			else if (key == "temporal") s.nr.temporal = v != 0;
+			else if (key == "stabilize") s.nr.stabilize = v != 0;
 			else if (key == "passes" && v >= 1 && static_cast<unsigned int>(v) <= forge::nr::max_passes) { s.nr.passes = static_cast<unsigned int>(v); s.nr.unlock_passes |= s.nr.passes > forge::nr::default_pass_limit; }
 			else if (key == "frame_log") s.nr.frame_log = v != 0;
 			else if (key == "lock" && (value == "game" || value == "dlaa" || value == "upscaling"))
@@ -1988,9 +2023,9 @@ namespace
 			runtime->set_effects_state(effects != 0);
 		if (close_overlay)
 			runtime->open_overlay(false, reshade::api::input_source::none);
-		FORGE_LOG("control %s: lock=%d scale=%.1f DLSS5=%d stage=%d temporal=%d passes=%u capture=%d test=%d effects=%d%s%s", seq.c_str(),
+		FORGE_LOG("control %s: lock=%d scale=%.1f DLSS5=%d stage=%d temporal=%d passes=%u capture=%d test=%d effects=%d stabilize=%d%s%s", seq.c_str(),
 			static_cast<int>(s.lock), s.render_scale, s.nr.enabled, static_cast<int>(s.nr.selected_stage()), s.nr.temporal, s.nr.pass_count(),
-			s.motion_capture, s.motion_capture_test, effects, issues.empty() ? "" : " rejected:", issues.c_str());
+			s.motion_capture, s.motion_capture_test, effects, s.nr.stabilize, issues.empty() ? "" : " rejected:", issues.c_str());
 
 		const std::wstring staged = g_control.ack + L".tmp";
 		if (FILE *ack = _wfopen(staged.c_str(), L"wb"))
@@ -2087,30 +2122,36 @@ namespace
 					continue;
 				const uint32_t crc = crc32(desc->code, desc->code_size);
 				const auto iris = forge::nr::iris_shader(desc->code, desc->code_size);
+				bool ui = false;
+				for (const uint32_t known : ui_shader_crcs)
+					ui |= crc == known;
+				if (!ui && iris == eye_layout::none)
+					continue;
+
+				// ReShade can report init more than once for the same live D3D11 object.
+				auto &bucket = bucket_for(pipeline.handle);
+				bool added_ui = false;
+				AcquireSRWLockExclusive(&g_shader_lock);
+				if (iris != eye_layout::none && g_iris_shaders.insert_or_assign(pipeline.handle, iris).second)
+					bucket.iris.fetch_add(1, std::memory_order_release);
+				if (ui && !is_ui_shader(pipeline.handle))
+					for (auto &slot : g_ui_shaders)
+						if (slot.load(std::memory_order_relaxed) == 0)
+						{
+							slot.store(pipeline.handle, std::memory_order_relaxed);
+							bucket.ui.fetch_add(1, std::memory_order_release);
+							added_ui = true;
+							break;
+						}
+				ReleaseSRWLockExclusive(&g_shader_lock);
 				if (iris != eye_layout::none)
 				{
-					AcquireSRWLockExclusive(&g_iris_lock);
-					g_iris_shaders[pipeline.handle] = iris;
-					ReleaseSRWLockExclusive(&g_iris_lock);
 					static std::atomic<unsigned> logged { 0 };
 					if (logged.fetch_add(1) < 8)
 						FORGE_LOG("Iris pixel shader %u found (%s)", crc, iris == eye_layout::target0_alpha ? "0.a" : "1.r");
 				}
-				for (const uint32_t ui : ui_shader_crcs)
-					if (crc == ui)
-					{
-						if (!is_ui_shader(pipeline.handle))
-						{
-							for (std::atomic<uint64_t> &slot : g_ui_shaders)
-							{
-								uint64_t empty = 0;
-								if (slot.compare_exchange_strong(empty, pipeline.handle))
-									break;
-							}
-							FORGE_LOG("UI pixel shader %u found", crc);
-						}
-						break;
-					}
+				if (added_ui)
+					FORGE_LOG("UI pixel shader %u found", crc);
 			}
 		}
 		if (!state)
@@ -2124,14 +2165,21 @@ namespace
 
 	void on_destroy_pipeline(reshade::api::device *, reshade::api::pipeline pipeline)
 	{
-		AcquireSRWLockExclusive(&g_iris_lock);
-		g_iris_shaders.erase(pipeline.handle);
-		ReleaseSRWLockExclusive(&g_iris_lock);
-		for (std::atomic<uint64_t> &slot : g_ui_shaders)
-		{
-			uint64_t handle = pipeline.handle;
-			slot.compare_exchange_strong(handle, 0);
-		}
+		if (!pipeline.handle)
+			return;
+		auto &bucket = bucket_for(pipeline.handle);
+		AcquireSRWLockExclusive(&g_shader_lock);
+		if (g_iris_shaders.erase(pipeline.handle))
+			bucket.iris.fetch_sub(1, std::memory_order_release);
+		if (bucket.ui.load(std::memory_order_relaxed))
+			for (auto &slot : g_ui_shaders)
+				if (slot.load(std::memory_order_relaxed) == pipeline.handle)
+				{
+					slot.store(0, std::memory_order_relaxed);
+					bucket.ui.fetch_sub(1, std::memory_order_release);
+					break;
+				}
+		ReleaseSRWLockExclusive(&g_shader_lock);
 	}
 
 	void on_destroy_command_queue(reshade::api::command_queue *queue)
@@ -2142,6 +2190,7 @@ namespace
 		reshade::api::command_list *mine = queue->get_immediate_command_list();
 		if (!g_immediate.compare_exchange_strong(mine, nullptr))
 			return;
+		g_imm_ui.store(false, std::memory_order_relaxed);
 		g_imm_iris.store(eye_layout::none);
 		forge::nr::clear_eye_targets();
 		forge::motion::release();
@@ -2226,9 +2275,16 @@ extern "C" __declspec(dllexport) void AddonUninit(HMODULE module, HMODULE reshad
 	reshade::unregister_event<reshade::addon_event::init_swapchain>(&on_init_swapchain);
 	g_imm_iris.store(eye_layout::none);
 	forge::nr::clear_eye_targets();
-	AcquireSRWLockExclusive(&g_iris_lock);
+	AcquireSRWLockExclusive(&g_shader_lock);
 	g_iris_shaders.clear();
-	ReleaseSRWLockExclusive(&g_iris_lock);
+	for (auto &slot : g_ui_shaders)
+		slot.store(0, std::memory_order_relaxed);
+	for (auto &bucket : g_shader_buckets)
+	{
+		bucket.iris.store(0, std::memory_order_release);
+		bucket.ui.store(0, std::memory_order_release);
+	}
+	ReleaseSRWLockExclusive(&g_shader_lock);
 	forge::desktop::release();
 	if (g_runtime)
 		forge::motion::unbind(g_runtime);

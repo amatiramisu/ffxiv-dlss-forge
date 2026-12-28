@@ -108,6 +108,7 @@ namespace forge::nr
 		bool enabled = false;
 		stage position = stage::after_upscaling;
 		bool temporal = true;
+		bool stabilize = false;  // filter the final post-SR edit separately from the model's own history
 		int device = 0;           // 0 Vulkan on DXVK's device (D3D12 without DXVK), 1 D3D12; from FORGE_NR_BACKEND
 		unsigned int passes = 1;
 		bool unlock_passes = false;

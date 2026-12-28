@@ -2,6 +2,7 @@
 #include "log.h"
 #include <cmath>
 #include <cstring>
+#include <utility>
 #include <reshade_api.hpp>
 
 namespace
@@ -16,12 +17,25 @@ namespace
 		}
 	}
 
+	struct vector_view
+	{
+		ID3D11Resource *source = nullptr; // identity only; the SRV retains the resource
+		ID3D11ShaderResourceView *srv = nullptr;
+		UINT width = 0, height = 0;
+
+		void release()
+		{
+			safe_release(srv);
+			source = nullptr;
+			width = height = 0;
+		}
+	};
+
 	struct state
 	{
 		SRWLOCK lock = SRWLOCK_INIT;
 		ID3D11DeviceContext *ctx = nullptr; // no reference: the immediate context of the game's device
-		ID3D11Resource *source = nullptr;   // identity of the game's vector texture, never dereferenced
-		ID3D11ShaderResourceView *vectors = nullptr;
+		vector_view active, previous; // the game can alternate vector textures
 		ID3D11Texture2D *info = nullptr;
 		ID3D11ShaderResourceView *info_view = nullptr;
 		float values[8] = {};
@@ -87,17 +101,15 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 		return;
 	guard l;
 
-	D3D11_TEXTURE2D_DESC d = {};
-	ID3D11Texture2D *tex = nullptr;
-	if (FAILED(vectors->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))))
-		return;
-	tex->GetDesc(&d);
-	tex->Release();
-	if (x >= d.Width || y >= d.Height)
-		return;
-
-	if (vectors != g.source)
+	if (vectors != g.active.source && vectors != g.previous.source)
 	{
+		D3D11_TEXTURE2D_DESC d = {};
+		ID3D11Texture2D *tex = nullptr;
+		if (FAILED(vectors->QueryInterface(__uuidof(ID3D11Texture2D), reinterpret_cast<void **>(&tex))))
+			return;
+		tex->GetDesc(&d);
+		tex->Release();
+		if (x >= d.Width || y >= d.Height) return;
 		ID3D11Device *dev = nullptr;
 		ctx->GetDevice(&dev);
 		if (dev == nullptr)
@@ -114,20 +126,29 @@ void forge::motion::publish(ID3D11DeviceContext *ctx, ID3D11Resource *vectors, u
 			FORGE_LOG("motion vectors: no view of the game's vector texture (%ux%u format %d)", d.Width, d.Height, static_cast<int>(d.Format));
 			return;
 		}
-		safe_release(g.vectors);
-		g.vectors = view;
-		g.source = vectors;
-		g.generation++;
+		g.previous.release();
+		g.previous = { vectors, view, d.Width, d.Height };
 		FORGE_LOG("motion vectors: game texture %p (%ux%u format %d) bound as %s, rectangle %u,%u %ux%u, scale %.3f %.3f",
 			static_cast<void *>(vectors), d.Width, d.Height, static_cast<int>(d.Format), semantic_vectors, x, y, w, h, scale_x, scale_y);
+	}
+	const bool change = vectors != g.active.source;
+	const auto &selected = change ? g.previous : g.active;
+	if (x >= selected.width || y >= selected.height) return;
+	if (change)
+	{
+		// A cache hit still changes the descriptors visible to each runtime.
+		std::swap(g.active, g.previous);
+		if (g.previous.width != g.active.width || g.previous.height != g.active.height)
+			g.previous.release();
+		g.generation++;
 	}
 	g.ctx = ctx;
 	g.published = true;
 
 	const float values[8] = {
 		scale_x / static_cast<float>(w), scale_y / static_cast<float>(h), 1.0f, 0.0f,
-		static_cast<float>(x) / static_cast<float>(d.Width), static_cast<float>(y) / static_cast<float>(d.Height),
-		static_cast<float>(w) / static_cast<float>(d.Width), static_cast<float>(h) / static_cast<float>(d.Height),
+		static_cast<float>(x) / static_cast<float>(g.active.width), static_cast<float>(y) / static_cast<float>(g.active.height),
+		static_cast<float>(w) / static_cast<float>(g.active.width), static_cast<float>(h) / static_cast<float>(g.active.height),
 	};
 	if (!g.valid || std::memcmp(values, g.values, sizeof(values)) != 0)
 	{
@@ -185,12 +206,12 @@ void forge::motion::present(reshade::api::effect_runtime *runtime)
 			g.valid = false;
 		}
 		g.published = false;
-		if (current ? current->generation == g.generation : g.vectors == nullptr)
+		if (current ? current->generation == g.generation : g.active.srv == nullptr)
 			return;
 
 		// Take ownership under the same lock as release(), then call ReShade outside it.
 		generation = g.generation;
-		vectors = g.vectors;
+		vectors = g.active.srv;
 		info = g.info_view;
 		if (vectors) vectors->AddRef();
 		if (info) info->AddRef();
@@ -217,11 +238,11 @@ void forge::motion::unbind(reshade::api::effect_runtime *runtime)
 void forge::motion::release()
 {
 	guard l;
-	safe_release(g.vectors);
+	g.active.release();
+	g.previous.release();
 	safe_release(g.info_view);
 	safe_release(g.info);
 	g.ctx = nullptr;
-	g.source = nullptr;
 	g.valid = false;
 	g.published = false;
 	g.generation++;

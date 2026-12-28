@@ -49,5 +49,21 @@ compile() {
 	echo "src/$name.h updated"
 }
 
-compile nr_shaders nr_stats:stats:STATS nr_pack_color:pack_color:PACK_COLOR nr_pack_guides:pack_guides:PACK_GUIDES nr_pack_work:pack_work:PACK_WORK nr_pack_mask:pack_mask:PACK_MASK nr_resolve:resolve:RESOLVE:ps_5_0 nr_output_vs:output_vs:OUTPUT_VS:vs_5_0
+compile nr_shaders nr_stats:stats:STATS \
+	nr_pack_color:pack_color:PACK_COLOR nr_pack_color_sdr:pack_color:PACK_COLOR_SDR \
+	nr_pack_color_sdr_unorm:pack_color:PACK_COLOR_SDR_UNORM \
+	nr_pack_work:pack_work:PACK_WORK nr_pack_work_sdr:pack_work:PACK_WORK_SDR \
+	nr_pack_work_sdr_unorm:pack_work:PACK_WORK_SDR_UNORM \
+	nr_capture_present:capture_present:CAPTURE_PRESENT nr_spill_present:spill_present:SPILL_PRESENT \
+	nr_pack_present_mask:pack_present_mask:PACK_PRESENT_MASK \
+	nr_pack_guides:pack_guides:PACK_GUIDES nr_pack_guides_mask:pack_guides:PACK_GUIDES_MASK \
+	nr_pack_frame:pack_guides:PACK_FRAME nr_pack_frame_mask:pack_guides:PACK_FRAME_MASK \
+	nr_pack_frame_unorm:pack_guides:PACK_FRAME_UNORM nr_pack_frame_mask_unorm:pack_guides:PACK_FRAME_MASK_UNORM \
+	nr_resolve:resolve:RESOLVE:ps_5_0 nr_stabilize:resolve:STABILIZE:ps_5_0 nr_stabilize_scaled:resolve:STABILIZE_SCALED:ps_5_0 \
+	nr_resolve_rgb:resolve_rgb:RESOLVE_RGB:ps_5_0 nr_resolve_rgb_view:resolve_rgb_view:RESOLVE_RGB_VIEW:ps_5_0 \
+	nr_inplace:resolve_inplace:INPLACE nr_inplace_scaled:resolve_inplace:INPLACE_SCALED nr_inplace_plain_scaled:resolve_inplace:INPLACE_PLAIN_SCALED \
+	nr_inplace_stabilize:resolve_inplace:INPLACE_STABILIZE nr_inplace_stabilize_scaled:resolve_inplace:INPLACE_STABILIZE_SCALED \
+	nr_resolve_plain_native:resolve:RESOLVE_PLAIN_NATIVE:ps_5_0 nr_resolve_plain_scaled:resolve:RESOLVE_PLAIN_SCALED:ps_5_0 \
+	nr_resolve_sdr_native:resolve:RESOLVE_SDR_NATIVE:ps_5_0 nr_resolve_sdr_scaled:resolve:RESOLVE_SDR_SCALED:ps_5_0 \
+	nr_output_vs:output_vs:OUTPUT_VS:vs_5_0
 compile motion_diagnostic_shaders motion_probe:probe:PROBE

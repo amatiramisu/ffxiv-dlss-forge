@@ -6,6 +6,7 @@
 #include "settings.h"
 #include <d3d11_4.h>
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdarg>
@@ -88,6 +89,7 @@ namespace
 		float nr_display[9] = {};
 		uint64_t recreates = 0;
 		unsigned int last_render_w = 0, last_render_h = 0;
+		std::array<void *, 4> last_inputs = {}, alternate_inputs = {}; // log identities only
 
 		Handle *live() const { return own_handle != nullptr ? own_handle : game_handle; }
 	};
@@ -709,15 +711,18 @@ namespace
 		return res;
 	}
 
-	// Logs the textures behind the game's DLSS inputs whenever the set changes (inside the evaluate, where they are alive)
-	void describe_inputs(ID3D11Resource *color, ID3D11Resource *depth, ID3D11Resource *motion, ID3D11Resource *output, DWORD thread)
+	// FFXIV can ping-pong two input sets. Only diagnostics need a log line
+	// for every switch between two sets we have already described.
+	void describe_inputs(feature_record &rec, ID3D11Resource *color, ID3D11Resource *depth, ID3D11Resource *motion,
+		ID3D11Resource *output, DWORD thread, bool diagnostics)
 	{
-		static void *seen[4] = {};
+		const std::array<void *, 4> ids = { color, depth, motion, output };
+		if (ids == rec.last_inputs) return;
+		const bool known = ids == rec.alternate_inputs;
+		rec.alternate_inputs = rec.last_inputs;
+		rec.last_inputs = ids;
+		if (known && !diagnostics) return;
 		ID3D11Resource *now[4] = { color, depth, motion, output };
-		void *ids[4] = { color, depth, motion, output };
-		if (std::memcmp(seen, ids, sizeof(ids)) == 0)
-			return;
-		std::memcpy(seen, ids, sizeof(ids));
 		const char *names[4] = { "color", "depth", "motion", "output" };
 		char line[512];
 		int n = 0;
@@ -760,7 +765,8 @@ namespace
 		}
 
 		g_eval_serial.fetch_add(1, std::memory_order_relaxed);
-		g_eval_thread.store(GetCurrentThreadId(), std::memory_order_relaxed);
+		const DWORD thread = GetCurrentThreadId();
+		g_eval_thread.store(thread, std::memory_order_relaxed);
 		// The context the DLSS feature was created on; NR and diagnostics use the native context when available
 		ID3D11DeviceContext *const run = rec->native ? unwrap(ctx) : ctx;
 		ID3D11DeviceContext *const native_run = rec->native ? run : unwrap(run);
@@ -842,7 +848,7 @@ namespace
 		get_d3d11(p, name::color, &color);
 		get_d3d11(p, name::depth, &depth);
 		get_d3d11(p, name::motion_vectors, &motion);
-		describe_inputs(color, depth, motion, out, GetCurrentThreadId());
+		describe_inputs(*rec, color, depth, motion, out, thread, capturing || s.nr.frame_log);
 		if (succeeded(res))
 		{
 			// The game's vectors for ReShade effects: at render size (MV low-res flag) or else at output size

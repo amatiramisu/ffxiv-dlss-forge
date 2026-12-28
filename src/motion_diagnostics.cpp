@@ -335,12 +335,13 @@ namespace
 			fprintf(g.frames, ",%s_id,%s_texture_w,%s_texture_h,%s_format,%s_bind,%s_mips,%s_array,%s_samples,%s_x,%s_y,%s_requested_w,%s_requested_h,%s_copy_w,%s_copy_h,%s_result", n,n,n,n,n,n,n,n,n,n,n,n,n,n,n);
 		fputs(",generation,recreates,nr_stage,nr_temporal,nr_guide_w,nr_guide_h,nr_sync_ms", g.frames);
 		for (unsigned int i = 0; i < 6; ++i) fprintf(g.frames, ",game_preset_%u,effective_preset_%u", i, i);
-		fputc('\n', g.frames);
+		fputs(",nr_stabilizing,nr_reprojecting\n", g.frames);
 		fputs("frame,present,probe,region,total,mv_valid,mv_zero,mv_below_0_001px,mv_raw_x,mv_raw_y,mv_raw_rms_x,mv_raw_rms_y,mv_px_x,mv_px_y,mv_px_rms_x,mv_px_rms_y,mv_raw_min_x,mv_raw_min_y,mv_raw_max_x,mv_raw_max_y,mv_px_max,input_bad,sr_bad,final_bad,input_mean,sr_mean,final_mean,input_rms,sr_rms,final_rms,depth_mean,depth_min,depth_max,depth_valid,depth_zero,input_min,input_max,sr_min,sr_max,final_min,final_max,mv_over_one_uv,final_mae,final_luma_change,final_stops,exposure_mean,exposure_valid", g.regions_file);
 		for (const char *image : { "input", "sr" }) for (const char *h : hypotheses)
 			fprintf(g.regions_file, ",%s_%s_mse,%s_%s_mae,%s_%s_count,%s_%s_rejected", image,h,image,h,image,h,image,h);
 		fputc('\n', g.regions_file);
-		fputs("probe,frame,present_counter,phase,time_ms,region,config,color_space,source,width,height,format,bind,result,count,bad,mean,rms,min,max,sampled,nr_frame_counter,nr_active,nr_stage,nr_temporal,nr_passes,nr_reset,nr_result,nr_work_w,nr_work_h,nr_guide_w,nr_guide_h,nr_gpu_ms,nr_sync_ms\n", g.surfaces);
+		fputs("probe,frame,present_counter,phase,time_ms,region,config,color_space,source,width,height,format,bind,result,count,bad,mean,rms,min,max,sampled,nr_frame_counter,nr_active,nr_stage,nr_temporal,nr_passes,nr_reset,nr_result,nr_work_w,nr_work_h,nr_guide_w,nr_guide_h,nr_gpu_ms,nr_sync_ms,nr_stabilizing,nr_reprojecting\n", g.surfaces);
+		fputs("For nr_frame_counter, nr_stabilizing indicates a write of post-SR edit history and nr_reprojecting indicates that prior edits were available. Individual pixels may reject history. The configuration records the requested stabilize setting.\n", g.notes);
 		fputs("presentation.csv samples the swapchain in the native present callback and at each ReShade finish-effects event before its overlay. Present-stage NR follows the effects: it precedes the present sample when an add-on rendered them and the finish-effects sample when ReShade did. These rows reference the latest completed NGX evaluation; frame=0 means none in this capture. The present counter advances in the native present callback. ReShade can invoke effects at other pipeline points, so use phase, time and probe ID together. Color-space values: 0 unknown, 1 sRGB, 2 scRGB, 3 PQ, 4 HLG; after-effects rows use the latest observed swapchain color space. Surface sample records use plane 3 for RGBA; other image planes are unavailable.\n", g.notes);
 		fputs("CPU timing columns through_sr_ms and hook_ms measure elapsed time since the input capture began, through SR and through hook NR respectively. These include capture copies and CPU scheduling. Sampled formats use float views for typeless float families and UNORM views for sRGB colour. Depth-stencil sources are copied in full and sampled at their recorded subrect. Other copies contain the recorded rectangle. Preset suffixes use NGX performance IDs 0..5.\n", g.notes);
 		fputs("Parameter-read bits: jitter X=1, Y=2, MV scale X=4, Y=8, pre-exposure=16, exposure scale=32, frame time=64. Unset bits indicate that the corresponding getter failed and its API default was recorded. Exposure texture statistics read its first texel.\n", g.notes);
@@ -357,9 +358,9 @@ namespace
 	void configuration(const forge::settings &s)
 	{
 		char b[768];
-		snprintf(b, sizeof(b), "test=%d forge=%d lock=%d render_scale=%.9g preset=%u exposure=%d desktop=%ux%u NR=%d stage=%d device=%d passes=%u work_scale=%.9g temporal=%d apply=%d compare=%d split=%.9g swap=%d debug=%d mask=%d blend=%d mask_show=%d estimate=%d white=%.9g",
+		snprintf(b, sizeof(b), "test=%d forge=%d lock=%d render_scale=%.9g preset=%u exposure=%d desktop=%ux%u NR=%d stage=%d device=%d passes=%u work_scale=%.9g temporal=%d apply=%d compare=%d split=%.9g swap=%d debug=%d mask=%d blend=%d mask_show=%d estimate=%d white=%.9g stabilize=%d",
 			s.motion_capture_test,s.enabled,static_cast<int>(s.lock),s.render_scale,s.preset,static_cast<int>(s.exposure),s.desktop_w,s.desktop_h,
-			s.nr.enabled,static_cast<int>(s.nr.selected_stage()),s.nr.device,s.nr.pass_count(),s.nr.work_scale,s.nr.temporal,s.nr.apply,s.nr.compare,s.nr.split,s.nr.swap,s.nr.debug_view,s.nr.mask.enabled,s.nr.mask.blend,s.nr.mask.show,s.nr.show_automask,s.nr.paper_white);
+			s.nr.enabled,static_cast<int>(s.nr.selected_stage()),s.nr.device,s.nr.pass_count(),s.nr.work_scale,s.nr.temporal,s.nr.apply,s.nr.compare,s.nr.split,s.nr.swap,s.nr.debug_view,s.nr.mask.enabled,s.nr.mask.blend,s.nr.mask.show,s.nr.show_automask,s.nr.paper_white,s.nr.stabilize);
 		std::string text(b);
 		for (unsigned int i = 0; i < s.nr.pass_count(); ++i)
 		{
@@ -446,8 +447,8 @@ namespace
 							static_cast<unsigned long long>(slot.info.config),slot.color_space,static_cast<unsigned long long>(r.identity),r.w,r.h,static_cast<unsigned int>(r.desc.Format),r.desc.BindFlags,static_cast<unsigned long>(r.result),
 							n,v[4][3],average(v[24][0],n),rms(v[24][1],n),n?v[27][0]:-1,n?v[27][1]:-1,slot.sampled);
 						const auto &nr = slot.nr;
-						fprintf(g.surfaces, ",%llu,%d,%d,%d,%u,%u,0x%X,%u,%u,%u,%u,%.6f,%.6f\n", static_cast<unsigned long long>(nr.frames),
-							nr.active,static_cast<int>(nr.position),nr.temporal,nr.passes,nr.reset_bits,nr.last_result,nr.work_w,nr.work_h,nr.guide_w,nr.guide_h,nr.gpu_ms,nr.sync_ms);
+						fprintf(g.surfaces, ",%llu,%d,%d,%d,%u,%u,0x%X,%u,%u,%u,%u,%.6f,%.6f,%d,%d\n", static_cast<unsigned long long>(nr.frames),
+							nr.active,static_cast<int>(nr.position),nr.temporal,nr.passes,nr.reset_bits,nr.last_result,nr.work_w,nr.work_h,nr.guide_w,nr.guide_h,nr.gpu_ms,nr.sync_ms,nr.stabilizing,nr.reprojecting);
 					}
 				}
 				if (slot.sampled && SUCCEEDED(sample_result))
@@ -580,7 +581,7 @@ namespace
 		fprintf(g.frames, ",%llu,%llu,%d,%d,%u,%u,%.6f", static_cast<unsigned long long>(v.generation), static_cast<unsigned long long>(v.recreates),
 			static_cast<int>(nr.position),nr.temporal,nr.guide_w,nr.guide_h,nr.sync_ms);
 		for (unsigned int i = 0; i < 6; ++i) fprintf(g.frames, ",%u,%u", v.game_presets[i], v.effective_presets[i]);
-		fputc('\n', g.frames);
+		fprintf(g.frames, ",%d,%d\n", nr.stabilizing, nr.reprojecting);
 	}
 }
 

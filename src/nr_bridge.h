@@ -59,6 +59,8 @@ namespace forge::nr
 		bool hdr = false;
 		stage position = stage::after_upscaling;
 		bool temporal = false;
+		bool stabilizing = false;  // writing edit history this frame
+		bool reprojecting = false; // a continuous prior edit is available
 		const char *eye_issue = nullptr;
 		unsigned int reset_bits = 0;
 		bool mask = false;       // the last frame handed the model a control mask
@@ -100,7 +102,8 @@ namespace forge::nr
 	// Test hook: with `all_live` every model parameter is written at evaluate and none triggers a rebuild,
 	// so the harness can tell which ones the snippet reads per evaluate.
 	void set_probe(bool all_live);
-	// Test hook: 0 the frame copy, 1 the model input, 2 the first model output, 3 the second model output
+	// Test hook: 0 the optional snapshot (null on copy-free frames), 1 the model input,
+	// 2 the first model output, 3 the second model output
 	// (pass 2, or the automask estimate), 4 the control mask, 5 normalized motion
 	ID3D11Texture2D *debug_texture(int which);
 	// Test hook: hands the model this picture as its control mask instead of the painted one. `rgba` holds

@@ -4,6 +4,8 @@
 
 #include <windows.h>
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <vector>
@@ -496,6 +498,31 @@ namespace forge::nr::sliders
 			uint64_t applied_gen = 0;
 		};
 
+		struct known_starts
+		{
+			struct entry { VkCuFunctionNVX func; VkDeviceAddress bda; } slots[max_passes];
+			uint64_t epoch;
+			unsigned count, next;
+
+			void remember(VkCuFunctionNVX func, VkDeviceAddress bda, uint64_t current)
+			{
+				if (epoch != current)
+				{
+					epoch = current;
+					count = next = 0;
+				}
+				if (count < max_passes) slots[count++] = { func, bda };
+			}
+		};
+
+		// A separate heap can be bound for every pass, including repeated presets.
+		// Out of line so emulated TLS needs just one lookup for the whole cache.
+		[[gnu::noinline]] known_starts &start_cache()
+		{
+			static thread_local known_starts starts {};
+			return starts;
+		}
+
 		struct manager
 		{
 			SRWLOCK lock = SRWLOCK_INIT;
@@ -506,6 +533,7 @@ namespace forge::nr::sliders
 			neural_sliders target;
 			uint64_t target_gen = 0;
 			uint64_t uploaded_gen = 0;
+			std::atomic<uint64_t> apply_epoch { 1 };
 
 			// Vulkan device handles and original entry points
 			VkInstance instance = VK_NULL_HANDLE;
@@ -540,13 +568,29 @@ namespace forge::nr::sliders
 			// Live tracked objects (guarded by lock)
 			std::vector<tracked_buffer> buffers;
 			std::vector<cu_func_entry> cu_funcs;
+			std::atomic<uint64_t> kernel_bits { 0 };
 			std::vector<bound_heap> heaps;
 
 			// Launch sequence matcher (guarded by lock)
+			uint64_t start_bits = 0;
+			std::atomic<uint64_t> match_bits { 0 };
+			std::atomic<uint64_t> start_epoch { 1 };
 			int seq_mode = 0; // 0 = idle/start, 1 = Preset A, 2 = Preset B
 			uint32_t seq_count = 0;
 			VkDeviceAddress seq_bdas[max_blocks] = {};
 		} g;
+
+		// A cached start depends on both the kernel classification and the live heap.
+		void invalidate_starts_locked()
+		{
+			g.start_epoch.fetch_add(1, std::memory_order_release);
+		}
+
+		// A new heap or completed worker can require another upload of the same target_gen.
+		void invalidate_apply_locked()
+		{
+			g.apply_epoch.fetch_add(1, std::memory_order_release);
+		}
 
 		void ensure_tables_locked()
 		{
@@ -598,6 +642,7 @@ namespace forge::nr::sliders
 				std::vector<float> *scratch) {
 				AcquireSRWLockExclusive(&g.lock);
 				preset_data &pd = g.presets[pidx];
+				invalidate_apply_locked();
 				pd.preparing = false;
 				if (verified)
 				{
@@ -985,6 +1030,8 @@ namespace forge::nr::sliders
 				std::memcpy(h.block_offsets, offsets, count * sizeof(uint64_t));
 				h.applied_gen = 0;
 				g.heaps.push_back(h);
+				invalidate_starts_locked();
+				invalidate_apply_locked();
 				if (!g.target.is_default())
 				{
 					g.uploaded_gen = 0;
@@ -1138,10 +1185,9 @@ namespace forge::nr::sliders
 			if (device == g.dev && buffer != VK_NULL_HANDLE)
 			{
 				AcquireSRWLockExclusive(&g.lock);
-				g.buffers.erase(std::remove_if(g.buffers.begin(), g.buffers.end(),
-					[&](const tracked_buffer &b) { return b.buffer == buffer; }), g.buffers.end());
-				g.heaps.erase(std::remove_if(g.heaps.begin(), g.heaps.end(),
-					[&](const bound_heap &h) { return h.buffer == buffer; }), g.heaps.end());
+				std::erase_if(g.buffers, [&](const tracked_buffer &b) { return b.buffer == buffer; });
+				if (std::erase_if(g.heaps, [&](const bound_heap &h) { return h.buffer == buffer; }))
+					invalidate_starts_locked();
 				ReleaseSRWLockExclusive(&g.lock);
 			}
 			g.real_destroy_buffer(device, buffer, pAllocator);
@@ -1159,6 +1205,73 @@ namespace forge::nr::sliders
 				ReleaseSRWLockExclusive(&g.lock);
 			}
 			return addr;
+		}
+
+		// A clear bit rules a handle out. A set bit still requires an exact handle check.
+		uint64_t kernel_bit(VkCuFunctionNVX function)
+		{
+			const uint64_t hash = std::bit_cast<uint64_t>(function) * 0x9e3779b97f4a7c15ull;
+			return 1ull << (hash >> 58);
+		}
+
+		// Only kind 2 can start a sequence. Publish idle state and possible starts
+		// together; an in-progress sequence must see all resets and continuations.
+		void publish_matcher_locked()
+		{
+			g.match_bits.store(g.seq_count == 0 ? g.start_bits : UINT64_MAX, std::memory_order_release);
+		}
+
+		// Rebuild under g.lock so destroying one handle cannot clear a bit
+		// shared by another. Publish before returning new handles to NGX.
+		void publish_kernels_locked()
+		{
+			uint64_t bits = 0;
+			g.start_bits = 0;
+			for (const auto &entry : g.cu_funcs)
+			{
+				const uint64_t bit = kernel_bit(entry.func);
+				bits |= bit;
+				if (entry.kind == 2)
+					g.start_bits |= bit;
+			}
+			invalidate_starts_locked(); // Also covers device reattachment.
+			g.kernel_bits.store(bits, std::memory_order_release);
+			publish_matcher_locked();
+		}
+
+		bool needs_match(const VkCuLaunchInfoNVX *info, VkDeviceAddress &bda)
+		{
+			const uint64_t bit = kernel_bit(info->function);
+			const uint64_t bits = g.match_bits.load(std::memory_order_acquire);
+			if ((bits & bit) == 0) [[likely]]
+				return false;
+
+			bda = 0; // Pass any decoded address through to the locked matcher on a miss.
+			// All ones means active (or saturated). Even a known start must reset a sequence.
+			if (bits == UINT64_MAX)
+				return (g.kernel_bits.load(std::memory_order_acquire) & bit) != 0;
+
+			// Idle: only an exact, still-live kind-2 hit can bypass the lock. A different
+			// first block can start another heap in the very same buffer.
+			auto &cache = start_cache();
+			if (cache.epoch != g.start_epoch.load(std::memory_order_acquire))
+				return true;
+			// Passes normally repeat in order. Check the predicted slot first.
+			for (unsigned n = cache.count, i = cache.next; n; --n)
+			{
+				const auto &start = cache.slots[i];
+				if (++i == cache.count) i = 0;
+				if (start.func != info->function)
+					continue;
+				if (bda == 0 && !extract_weight_bda(info, bda))
+					return true;
+				if (bda == start.bda)
+				{
+					cache.next = i;
+					return false;
+				}
+			}
+			return true;
 		}
 
 		VkResult VKAPI_CALL hook_create_cu_func(VkDevice device, const VkCuFunctionCreateInfoNVX *pCreateInfo,
@@ -1183,6 +1296,7 @@ namespace forge::nr::sliders
 					}
 					if (!updated)
 						g.cu_funcs.push_back(cu_func_entry { *pFunction, kind });
+					publish_kernels_locked();
 					ReleaseSRWLockExclusive(&g.lock);
 				}
 			}
@@ -1194,8 +1308,8 @@ namespace forge::nr::sliders
 			if (device == g.dev && function != VK_NULL_HANDLE)
 			{
 				AcquireSRWLockExclusive(&g.lock);
-				g.cu_funcs.erase(std::remove_if(g.cu_funcs.begin(), g.cu_funcs.end(),
-					[&](const cu_func_entry &e) { return e.func == function; }), g.cu_funcs.end());
+				if (std::erase_if(g.cu_funcs, [&](const cu_func_entry &e) { return e.func == function; }))
+					publish_kernels_locked();
 				ReleaseSRWLockExclusive(&g.lock);
 			}
 			g.real_destroy_cu_func(device, function, pAllocator);
@@ -1203,9 +1317,11 @@ namespace forge::nr::sliders
 
 		void VKAPI_CALL hook_launch_cu(VkCommandBuffer commandBuffer, const VkCuLaunchInfoNVX *pLaunchInfo)
 		{
-			if (pLaunchInfo != nullptr && pLaunchInfo->function != VK_NULL_HANDLE)
+			VkDeviceAddress bda;
+			if (pLaunchInfo != nullptr && pLaunchInfo->function != VK_NULL_HANDLE && needs_match(pLaunchInfo, bda))
 			{
 				AcquireSRWLockExclusive(&g.lock);
+				const bool was_idle = g.seq_count == 0;
 				uint8_t kind = 0;
 				for (const cu_func_entry &e : g.cu_funcs)
 				{
@@ -1222,8 +1338,7 @@ namespace forge::nr::sliders
 				}
 				else if (kind >= 2 && kind <= 6)
 				{
-					VkDeviceAddress bda = 0;
-					if (extract_weight_bda(pLaunchInfo, bda))
+					if (bda != 0 || extract_weight_bda(pLaunchInfo, bda))
 					{
 						if (kind == 2)
 						{
@@ -1238,6 +1353,8 @@ namespace forge::nr::sliders
 							}
 							if (known)
 							{
+								if (was_idle)
+									start_cache().remember(pLaunchInfo->function, bda, g.start_epoch.load(std::memory_order_relaxed));
 								g.seq_mode = 0;
 								g.seq_count = 0;
 							}
@@ -1283,6 +1400,8 @@ namespace forge::nr::sliders
 						}
 					}
 				}
+				if (was_idle != (g.seq_count == 0))
+					publish_matcher_locked();
 				ReleaseSRWLockExclusive(&g.lock);
 			}
 			g.real_launch_cu(commandBuffer, pLaunchInfo);
@@ -1396,6 +1515,8 @@ namespace forge::nr::sliders
 		g.heaps.clear();
 		g.seq_mode = 0;
 		g.seq_count = 0;
+		publish_kernels_locked();
+		invalidate_apply_locked();
 		g.uploaded_gen = 0;
 
 		g.instance = instance;
@@ -1446,9 +1567,16 @@ namespace forge::nr::sliders
 
 	bool apply(VkCommandBuffer cmd, const neural_sliders &s)
 	{
+		// Compare against the actual target: slider equality has a tolerance and isn't transitive.
+		struct snapshot { uint64_t epoch = 0; neural_sliders target; };
+		static thread_local snapshot synced;
+		if (synced.epoch == g.apply_epoch.load(std::memory_order_acquire) && synced.target == s)
+			return false;
+
 		AcquireSRWLockExclusive(&g.lock);
 		if (g.target != s)
 		{
+			invalidate_apply_locked();
 			g.target = s;
 			g.target_gen++;
 			if (!s.is_default())
@@ -1459,6 +1587,12 @@ namespace forge::nr::sliders
 			}
 		}
 		const bool changed = g.uploaded_gen != g.target_gen && maybe_upload_locked(cmd);
+		// With no heaps, work can only resume on a bind, which invalidates the snapshot.
+		if (g.uploaded_gen == g.target_gen || g.heaps.empty())
+		{
+			synced.target = g.target;
+			synced.epoch = g.apply_epoch.load(std::memory_order_relaxed);
+		}
 		ReleaseSRWLockExclusive(&g.lock);
 		return changed;
 	}
