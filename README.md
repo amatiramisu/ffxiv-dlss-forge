@@ -10,7 +10,8 @@ Select NVIDIA DLSS in the game's Graphics Settings. Use the ReShade Overlay for 
 Forge checks GitHub once per game launch for a newer stable release. Click the version notice to open the release page. Under **Diagnostics**, use **Check now** to check again at any time, even with **Check for updates at startup** disabled. To disable automatic checks before launching the game, set CheckForUpdates=0 in the FFXIV_DLSS_FORGE section of ReShade.ini.
 
 DLSS 5 needs `nvngx_dlssnr.dll` next to `ffxiv_dx11.exe`.
-DSR / DL-DSR desktop resolutions on Linux require [proton-wineland-ffxiv](https://github.com/amatiramisu/proton-wineland-ffxiv) (use the release zip unless building from source).
+
+For DSR and DL-DSR on Linux, use [FFXIV Proton-GE](https://github.com/amatiramisu/ffxiv-proton-ge). This fork tracks [GloriousEggroll's proton-ge-custom](https://github.com/GloriousEggroll/proton-ge-custom) and adds the display modes and downsampling controls that Forge uses.
 
 ## DLSS 5 image quality
 
